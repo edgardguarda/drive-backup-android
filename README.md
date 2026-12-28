@@ -43,3 +43,6 @@ Mesmo com o APK instalado, o Google só libera o token OAuth se você registrar 
    - **Nome do pacote:** `com.seuapp.backup`
    - **Impressão digital SHA-1:** rode `./gradlew signingReport` (ou pegue a SHA-1 da chave debug/upload do Play Console).
 4. Para publicar na Play Store, adicione também a SHA-1 de **Play App Signing**, a URL pública da **Política de Privacidade**, o formulário **Segurança dos dados** e a justificativa do Foreground Service **`dataSync`**.
+
+## Privacidade
+Veja a [Política de Privacidade](PRIVACY.md).
