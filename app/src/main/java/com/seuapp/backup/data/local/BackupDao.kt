@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 data class BackupStats(
@@ -14,6 +15,9 @@ data class BackupStats(
     val failed: Int = 0
 )
 
+/** Arquivo confirmado pelo Drive, à espera de ser anotado no banco. */
+data class Sent(val uriString: String, val driveFileId: String, val md5: String?)
+
 @Dao
 interface BackupDao {
 
@@ -21,7 +25,7 @@ interface BackupDao {
     @Query("SELECT * FROM backup_files WHERE substr(uriString, 1, length(:prefix)) = :prefix")
     suspend fun getUnder(prefix: String): List<BackupFileEntity>
 
-    @Query("SELECT * FROM backup_files WHERE status != 'UPLOADED' ORDER BY sizeBytes ASC")
+    @Query("SELECT * FROM backup_files WHERE status != 'UPLOADED'")
     suspend fun getPending(): List<BackupFileEntity>
 
     @Query("SELECT * FROM backup_files WHERE status != 'PENDING' ORDER BY status = 'FAILED' DESC, updatedAt DESC LIMIT 30")
@@ -68,6 +72,10 @@ interface BackupDao {
         md5: String?,
         updatedAt: Long = System.currentTimeMillis()
     )
+
+    /** Grava muitos de uma vez: uma gravação por arquivo atrasaria o envio e a tela. */
+    @Transaction
+    suspend fun markAllUploaded(files: List<Sent>) = files.forEach { markUploaded(it.uriString, it.driveFileId, it.md5) }
 
     @Query(
         "UPDATE backup_files SET status = 'FAILED', retryCount = retryCount + 1, lastError = :error, " +

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import android.text.format.Formatter
@@ -23,11 +24,13 @@ import com.seuapp.backup.data.local.BackupDao
 import com.seuapp.backup.data.local.BackupDatabase
 import com.seuapp.backup.data.local.BackupFileEntity
 import com.seuapp.backup.data.local.BackupPrefs
+import com.seuapp.backup.data.local.Sent
 import com.seuapp.backup.data.remote.DriveAuthException
 import com.seuapp.backup.data.remote.DriveClient
 import com.seuapp.backup.data.remote.DriveFolders
 import com.seuapp.backup.data.remote.DriveQuotaException
 import com.seuapp.backup.data.remote.GoogleTokenProvider
+import com.seuapp.backup.data.remote.NoRoomException
 import com.seuapp.backup.data.remote.TransientDriveException
 import com.seuapp.backup.data.remote.UploadSource
 import com.seuapp.backup.domain.BackupPaths
@@ -35,15 +38,19 @@ import com.seuapp.backup.domain.BackupRoots
 import com.seuapp.backup.domain.FileBackup
 import com.seuapp.backup.domain.FileScanner
 import com.seuapp.backup.domain.StorageAccess
+import com.seuapp.backup.domain.UploadQueues
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.FileInputStream
 import java.io.FileNotFoundException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -55,7 +62,22 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     private var inForeground = false
 
     // O manual e o automático nunca rodam ao mesmo tempo
-    override suspend fun doWork(): Result = running.withLock { run() }
+    override suspend fun doWork(): Result = running.withLock {
+        val wifi = keepWifiFast()
+        try {
+            run()
+        } finally {
+            wifi?.release()
+        }
+    }
+
+    /** Sem isto, o Android reduz o ritmo do Wi-Fi quando a tela apaga. */
+    @Suppress("DEPRECATION")
+    private fun keepWifiFast(): WifiManager.WifiLock? = runCatching {
+        applicationContext.getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DriveBackup:envio")
+            .apply { setReferenceCounted(false); acquire() }
+    }.getOrNull()
 
     override suspend fun getForegroundInfo() = foregroundInfo(progressNotification("Procurando arquivos novos…", null))
 
@@ -68,12 +90,8 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val dao = BackupDatabase.getInstance(applicationContext).backupDao()
         dao.resetInterruptedUploads()
         val unreadable = FileScanner(applicationContext, dao).scan(roots)
-        val pending = dao.getPending()
-
-        val transient = AtomicReference<String?>(null)
-        val failed = AtomicInteger(0)
-        try {
-            if (pending.isNotEmpty()) uploadAll(pending, dao, transient, failed)
+        val outcome = try {
+            uploadPending(dao)
         } catch (e: DriveAuthException) {
             prefs.driveConnected = false
             return stopWith(e.message!!)
@@ -83,7 +101,13 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return retryOrGiveUp(e.message!!)
         }
 
-        transient.get()?.let { return retryOrGiveUp(it) }
+        outcome.transient?.let { return retryOrGiveUp(it) }
+        if (outcome.withoutRoom > 0) {
+            return stopWith(
+                "${outcome.withoutRoom} arquivo(s) (${size(outcome.bytesWithoutRoom)}) não cabem no Google Drive. " +
+                    "Libere espaço ou escolha menos pastas."
+            )
+        }
         if (unreadable.isNotEmpty()) {
             val lostAccess = unreadable.any { BackupRoots.isFile(it) } && !StorageAccess.granted(applicationContext)
             return stopWith(
@@ -91,64 +115,96 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 else "Não foi possível ler: ${unreadable.joinToString { BackupRoots.label(it) }}. Remova e adicione de novo."
             )
         }
-        val failures = failed.get()
+        val failures = outcome.failed
         prefs.recordRun(if (failures > 0) "$failures arquivo(s) não puderam ser enviados" else null)
         notifications.cancel(ALERT_ID)
         return Result.success()
     }
 
-    private suspend fun uploadAll(
-        pending: List<BackupFileEntity>,
-        dao: BackupDao,
-        transient: AtomicReference<String?>,
-        failed: AtomicInteger
-    ) {
+    private class Outcome(val transient: String?, val failed: Int, val withoutRoom: Int, val bytesWithoutRoom: Long)
+
+    /** Repete a fila enquanto houver avanço, em vez de recomeçar o trabalho por causa de poucas falhas de rede. */
+    private suspend fun uploadPending(dao: BackupDao): Outcome {
         val client = DriveClient(GoogleTokenProvider(applicationContext))
         val backup = FileBackup(client, DriveFolders(client))
-        val device = BackupPaths.deviceFolder(Build.MODEL, androidId())
-        val next = AtomicInteger(0)
-        val progress = Progress(pending.size, pending.sumOf { it.sizeBytes })
-
-        coroutineScope {
-            val reporter = launch {
-                while (true) {
-                    report(progress)
-                    delay(1_000)
-                }
-            }
-            // Poucos trabalhadores puxando da fila, em vez de uma tarefa por arquivo
-            val workers = List(MAX_CONCURRENT_UPLOADS) {
-                launch {
-                    while (true) {
-                        val file = pending.getOrNull(next.getAndIncrement()) ?: break
-                        progress.fileName = file.displayName
-                        try {
-                            uploadOne(file, device, backup, dao, progress)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: DriveAuthException) {
-                            throw e // para tudo: vale para todos os arquivos
-                        } catch (e: DriveQuotaException) {
-                            throw e
-                        } catch (e: TransientDriveException) {
-                            transient.set(e.message)
-                            dao.markFailed(file.uriString, e.message!!, keepSession = true)
-                        } catch (e: Exception) {
-                            failed.incrementAndGet()
-                            dao.markFailed(file.uriString, describe(e), keepSession = false)
-                        }
-                        progress.finished(file.sizeBytes)
-                    }
-                }
-            }
-            workers.joinAll()
-            reporter.cancel()
+        while (true) {
+            val pending = dao.getPending()
+            if (pending.isEmpty()) return Outcome(null, 0, 0, 0)
+            val room = Room(client.freeSpace())
+            val progress = Progress(pending.size, pending.sumOf { it.sizeBytes }, room.free)
+            val outcome = uploadAll(pending, backup, dao, progress, room)
+            if (outcome.transient == null || progress.uploaded.get() == 0) return outcome
+            delay(15_000)
         }
     }
 
+    private suspend fun uploadAll(
+        pending: List<BackupFileEntity>, backup: FileBackup, dao: BackupDao, progress: Progress, room: Room
+    ): Outcome {
+        val device = BackupPaths.deviceFolder(Build.MODEL, androidId())
+        val queues = UploadQueues(pending)
+        val transient = AtomicReference<String?>(null)
+        val failed = AtomicInteger(0)
+        val withoutRoom = AtomicInteger(0)
+        val bytesWithoutRoom = AtomicLong(0)
+        val confirmed = ConcurrentLinkedQueue<Sent>()
+
+        suspend fun saveConfirmed() {
+            val batch = generateSequence { confirmed.poll() }.toList()
+            if (batch.isNotEmpty()) dao.markAllUploaded(batch)
+        }
+
+        try {
+            coroutineScope {
+                val reporter = launch {
+                    while (true) {
+                        delay(1_000)
+                        saveConfirmed()
+                        report(progress)
+                    }
+                }
+                report(progress)
+                val workers = List(SMALL_WORKERS + LARGE_WORKERS) { index ->
+                    launch {
+                        while (true) {
+                            val file = queues.next(preferLarge = index < LARGE_WORKERS) ?: break
+                            progress.fileName = file.displayName
+                            try {
+                                confirmed += uploadOne(file, device, backup, dao, progress, room)
+                                progress.uploaded.incrementAndGet()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: DriveAuthException) {
+                                throw e // para tudo: vale para todos os arquivos
+                            } catch (e: DriveQuotaException) {
+                                throw e
+                            } catch (e: NoRoomException) {
+                                withoutRoom.incrementAndGet()
+                                bytesWithoutRoom.addAndGet(file.sizeBytes)
+                            } catch (e: TransientDriveException) {
+                                transient.set(e.message)
+                                dao.markFailed(file.uriString, e.message!!, keepSession = true)
+                            } catch (e: Exception) {
+                                failed.incrementAndGet()
+                                dao.markFailed(file.uriString, describe(e), keepSession = false)
+                            }
+                            progress.finished(file.sizeBytes)
+                        }
+                    }
+                }
+                workers.joinAll()
+                reporter.cancel()
+            }
+        } finally {
+            // Mesmo se o backup for interrompido, o que o Drive já confirmou fica anotado
+            withContext(NonCancellable) { saveConfirmed() }
+        }
+        return Outcome(transient.get(), failed.get(), withoutRoom.get(), bytesWithoutRoom.get())
+    }
+
     private suspend fun uploadOne(
-        file: BackupFileEntity, device: String, backup: FileBackup, dao: BackupDao, progress: Progress
-    ) {
+        file: BackupFileEntity, device: String, backup: FileBackup, dao: BackupDao, progress: Progress, room: Room
+    ): Sent {
         val uri = Uri.parse(file.uriString)
         val source = UploadSource(file.displayName, file.mimeType, file.sizeBytes, file.lastModified) {
             if (uri.scheme == "file") FileInputStream(uri.path!!)
@@ -158,38 +214,56 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val folder = file.relativePath.removeSuffix("/${file.displayName}").split('/')
         val remote = backup.backup(
             source, listOf(device) + folder, file.uploadSessionUri,
+            beforeUpload = { room.reserve(file.sizeBytes) },
             onSession = { dao.saveSession(file.uriString, it) },
             onBytes = { progress.sent.addAndGet(it) }
         )
-        dao.markUploaded(file.uriString, remote.id, remote.md5)
+        return Sent(file.uriString, remote.id, remote.md5)
+    }
+
+    /** O espaço é dividido com o Gmail, que para de receber e-mails se lotar. Por isso sobra uma reserva. */
+    private class Room(val free: Long?) {
+        private val left = AtomicLong(((free ?: Long.MAX_VALUE) - RESERVE).coerceAtLeast(0))
+
+        fun reserve(size: Long) {
+            while (true) {
+                val current = left.get()
+                if (size > current) throw NoRoomException()
+                if (left.compareAndSet(current, current - size)) return
+            }
+        }
     }
 
     /** Andamento somado de todos os envios, lido uma vez por segundo. */
-    private class Progress(val total: Int, val bytesTotal: Long) {
+    private class Progress(val total: Int, val bytesTotal: Long, val driveFree: Long?) {
         val sent = AtomicLong(0)
         val done = AtomicInteger(0)
+        val uploaded = AtomicInteger(0)
         val bytesDone = AtomicLong(0)
         @Volatile var fileName: String? = null
-        var speed = 0L
+        private val samples = ArrayDeque<Triple<Long, Long, Int>>()
+        var bytesPerSecond = 0L
             private set
-        private var lastSent = 0L
-        private var lastTime = System.nanoTime()
+        var secondsLeft = -1L
+            private set
 
         fun finished(size: Long) {
             bytesDone.addAndGet(size)
             done.incrementAndGet()
         }
 
-        /** Média móvel, para o número não pular a cada segundo. */
-        fun updateSpeed() {
-            val now = System.nanoTime()
-            val seconds = (now - lastTime) / 1e9
-            if (seconds < 0.5) return
-            val current = sent.get()
-            val instant = (current - lastSent) / seconds
-            speed = (if (speed == 0L) instant else speed * 0.7 + instant * 0.3).toLong()
-            lastSent = current
-            lastTime = now
+        /** Média do último minuto. O fim depende do que demorar mais: os bytes ou a quantidade de arquivos. */
+        fun update() {
+            samples.addLast(Triple(System.nanoTime(), sent.get(), done.get()))
+            if (samples.size > 60) samples.removeFirst()
+            val (time, bytes, files) = samples.first()
+            val seconds = (System.nanoTime() - time) / 1e9
+            if (seconds < 2) return
+            val byteRate = (sent.get() - bytes) / seconds
+            val fileRate = (done.get() - files) / seconds
+            bytesPerSecond = byteRate.toLong()
+            secondsLeft = if (seconds < 20 || byteRate <= 0 || fileRate <= 0) -1
+            else maxOf((bytesTotal - visibleBytes()) / byteRate, if (total > 1000) (total - done.get()) / fileRate else 0.0).toLong()
         }
 
         /** Inclui o que já subiu dos arquivos grandes ainda em andamento. */
@@ -219,6 +293,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(openApp())
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
             .build()
         notifications.notify(ALERT_ID, notification)
         return Result.failure()
@@ -242,14 +317,15 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     }
 
     private suspend fun report(progress: Progress) {
-        progress.updateSpeed()
+        progress.update()
         setProgress(
             workDataOf(
                 KEY_DONE to progress.done.get(), KEY_TOTAL to progress.total, KEY_FILE to progress.fileName,
-                KEY_BYTES_DONE to progress.visibleBytes(), KEY_BYTES_TOTAL to progress.bytesTotal, KEY_SPEED to progress.speed
+                KEY_BYTES_DONE to progress.visibleBytes(), KEY_BYTES_TOTAL to progress.bytesTotal, KEY_SPEED to progress.bytesPerSecond,
+                KEY_SECONDS_LEFT to progress.secondsLeft, KEY_DRIVE_FREE to (progress.driveFree ?: -1L)
             )
         )
-        if (inForeground) notifications.notify(PROGRESS_ID, progressNotification(size(progress.speed) + "/s", progress))
+        if (inForeground) notifications.notify(PROGRESS_ID, progressNotification(size(progress.bytesPerSecond) + "/s", progress))
     }
 
     private fun size(bytes: Long) = Formatter.formatShortFileSize(applicationContext, bytes)
@@ -308,7 +384,11 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         private const val ALERT_CHANNEL = "backup_alerts"
         private const val PROGRESS_ID = 1001
         private const val ALERT_ID = 1002
-        private const val MAX_CONCURRENT_UPLOADS = 6
+        const val KEY_SECONDS_LEFT = "seconds_left"
+        const val KEY_DRIVE_FREE = "drive_free"
+        private const val SMALL_WORKERS = 10
+        private const val LARGE_WORKERS = 4
+        private const val RESERVE = 1024L * 1024 * 1024
         private const val MAX_ATTEMPTS = 5
         private val running = Mutex()
     }

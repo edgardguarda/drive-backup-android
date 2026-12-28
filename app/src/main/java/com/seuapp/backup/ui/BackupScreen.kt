@@ -176,19 +176,24 @@ private fun RunningProgress(activity: BackupActivity.Running) {
     else activity.done.toFloat() / activity.total
     LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
     Text("${activity.done} de ${activity.total} arquivos, ${size(activity.bytesDone)} de ${size(activity.bytesTotal)}")
-    if (activity.bytesPerSecond > 0) {
-        val seconds = (activity.bytesTotal - activity.bytesDone) / activity.bytesPerSecond
+    Text(
+        "${size(activity.bytesPerSecond)}/s, ${remaining(activity.secondsLeft)}",
+        style = MaterialTheme.typography.titleMedium
+    )
+    if (activity.driveFree in 0 until activity.bytesTotal) {
         Text(
-            "${size(activity.bytesPerSecond)}/s, ${remaining(seconds)}",
-            style = MaterialTheme.typography.titleMedium
+            "Não cabe tudo: o Drive tinha ${size(activity.driveFree)} livres. Fotos, vídeos e documentos recentes vão primeiro.",
+            color = MaterialTheme.colorScheme.error
         )
     }
 }
 
 private fun remaining(seconds: Long) = when {
+    seconds < 0 -> "calculando o tempo…"
     seconds < 60 -> "falta menos de 1 min"
     seconds < 3600 -> "faltam cerca de ${seconds / 60} min"
-    else -> "faltam cerca de ${seconds / 3600} h ${seconds % 3600 / 60} min"
+    seconds < 48 * 3600 -> "faltam cerca de ${(seconds + 1800) / 3600} h"
+    else -> "faltam cerca de ${(seconds + 43_200) / 86_400} dias"
 }
 
 @Composable

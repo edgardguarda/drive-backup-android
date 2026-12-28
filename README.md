@@ -7,7 +7,8 @@ Projeto Android completo em **Kotlin + Jetpack Compose**, pronto para compilar e
 - **Mesma estrutura no Drive:** `DriveBackup/<aparelho>/Armazenamento interno/DCIM/Camera/...`, uma pasta por aparelho.
 - **Só envia o que mudou:** arquivo igual é ignorado (MD5) e arquivo alterado atualiza o que já está no Drive, inclusive após reinstalar o app.
 - **Nada é apagado no Drive:** remover um arquivo do celular não remove o backup.
-- **Envio rápido:** 6 arquivos por vez, cada um na própria conexão. Os pequenos vão em uma única requisição e os grandes em fluxo contínuo, com retomada.
+- **Envio rápido:** duas filas ao mesmo tempo, 10 arquivos pequenos e 4 grandes. Fotos, vídeos e documentos recentes vão primeiro. O ritmo se ajusta ao limite do Drive.
+- **Espaço:** avisa quando não cabe tudo e deixa 1 GB livre, porque o espaço é dividido com o Gmail.
 - **Automático:** verifica a cada hora, logo após fotos ou vídeos novos e ao abrir o app.
 
 O app usa a permissão "Acesso a todos os arquivos". Sem ela, dá para usar o seletor do Android, com mais limites. Pastas ocultas, `Android/data` e `Android/obb` ficam de fora.

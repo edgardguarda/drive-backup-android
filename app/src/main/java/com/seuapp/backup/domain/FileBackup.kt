@@ -24,6 +24,7 @@ class FileBackup(
         source: UploadSource,
         folderPath: List<String>,
         resumeSession: String?,
+        beforeUpload: () -> Unit = {},
         onSession: suspend (String) -> Unit = {},
         onBytes: (Long) -> Unit = {}
     ): RemoteFile {
@@ -36,11 +37,13 @@ class FileBackup(
             val data = readSmall(source)
             localMd5 = MessageDigest.getInstance("MD5").digest(data).toHex()
             if (existing.hasMd5(localMd5)) return existing!!
+            beforeUpload()
             uploaded = client.uploadSmall(source, data, localMd5, folder.id, existing?.id)
             onBytes(data.size.toLong())
         } else {
             // Só lê o arquivo inteiro antes de enviar quando há algo no Drive para comparar
             if (existing != null && existing.hasMd5(md5(source.open))) return existing
+            beforeUpload()
             val result = client.uploadLarge(source, folder.id, existing?.id, resumeSession, onSession, onBytes)
             uploaded = result.file
             localMd5 = result.sentMd5 ?: md5(source.open)

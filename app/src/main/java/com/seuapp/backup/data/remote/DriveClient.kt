@@ -36,7 +36,7 @@ interface TokenProvider {
     suspend fun invalidate(token: String)
 }
 
-data class RemoteFile(val id: String, val name: String, val md5: String?, val isFolder: Boolean = false)
+data class RemoteFile(val id: String, val name: String, val md5: String?, val isFolder: Boolean = false, val parentId: String? = null)
 
 class UploadSource(
     val name: String,
@@ -50,7 +50,8 @@ class UploadSource(
 class DriveClient(
     private val tokens: TokenProvider,
     private val baseUrl: String = "https://www.googleapis.com",
-    private val retryDelayMs: Long = 1_000
+    private val retryDelayMs: Long = 1_000,
+    private val limiter: WriteLimiter = WriteLimiter()
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -74,11 +75,23 @@ class DriveClient(
     suspend fun listChildren(folderId: String): List<RemoteFile> =
         list("'$folderId' in parents and trashed = false")
 
+    /** Todas as pastas criadas pelo app, em poucas consultas. */
+    suspend fun listFolders(): List<RemoteFile> = list("mimeType = '$FOLDER_MIME' and trashed = false")
+
+    /** Espaço livre na conta, em bytes, ou null se for ilimitado. */
+    suspend fun freeSpace(): Long? {
+        val url = "$baseUrl/drive/v3/about".toHttpUrl().newBuilder()
+            .addQueryParameter("fields", "storageQuota(limit,usage)").build()
+        val quota = authorized({ Request.Builder().url(url).get() }) { json(it) }.optJSONObject("storageQuota")
+        val limit = quota?.optString("limit")?.toLongOrNull() ?: return null
+        return (limit - (quota.optString("usage").toLongOrNull() ?: 0L)).coerceAtLeast(0)
+    }
+
     suspend fun createFolder(name: String, parentId: String?): String {
         val meta = JSONObject().put("name", name).put("mimeType", FOLDER_MIME)
         if (parentId != null) meta.put("parents", JSONArray().put(parentId))
         val url = "$baseUrl/drive/v3/files".toHttpUrl().newBuilder().addQueryParameter("fields", "id").build()
-        return authorized({ Request.Builder().url(url).post(meta.toBody()) }) { json(it).getString("id") }
+        return writing { authorized({ Request.Builder().url(url).post(meta.toBody()) }, retry = false) { json(it).getString("id") } }
     }
 
     private suspend fun list(query: String): List<RemoteFile> {
@@ -87,7 +100,7 @@ class DriveClient(
         do {
             val url = "$baseUrl/drive/v3/files".toHttpUrl().newBuilder()
                 .addQueryParameter("q", query)
-                .addQueryParameter("fields", "nextPageToken,files(id,name,md5Checksum,mimeType)")
+                .addQueryParameter("fields", "nextPageToken,files(id,name,md5Checksum,mimeType,parents)")
                 .addQueryParameter("orderBy", "createdTime")
                 .addQueryParameter("pageSize", "1000")
                 .apply { pageToken?.let { addQueryParameter("pageToken", it) } }
@@ -108,16 +121,34 @@ class DriveClient(
             .addPart(metadata(source, parentId, existingId).toBody())
             .addPart(data.toRequestBody(mediaType(source.mimeType)))
             .build().sentOnce()
+        // A resposta pode ter se perdido depois de o Drive gravar: confere antes de criar outro igual
+        val alreadySaved: suspend () -> RemoteFile? = {
+            if (existingId != null) null
+            else listChildren(parentId).firstOrNull { it.name == source.name && it.md5 == md5 }
+        }
+        return writing(alreadySaved) {
+            authorized({ uploadRequest("multipart", existingId, body) }, retry = false) { json(it).toRemoteFile() }
+        }
+    }
+
+    /** Cria algo no Drive respeitando o ritmo que ele aceita. */
+    private suspend fun <T : Any> writing(recover: suspend () -> T? = { null }, block: suspend () -> T): T {
         var failures = 0
+        var refusals = 0
         while (true) {
+            limiter.await()
             try {
-                return authorized({ uploadRequest("multipart", existingId, body) }, retry = false) { json(it).toRemoteFile() }
+                return block().also { limiter.success() }
             } catch (e: TransientDriveException) {
-                if (++failures > MAX_RETRIES) throw e
-                delay(backoff(failures))
-                // A resposta pode ter se perdido depois de o Drive gravar: confere antes de criar outro igual
-                if (existingId == null) {
-                    listChildren(parentId).firstOrNull { it.name == source.name && it.md5 == md5 }?.let { return it }
+                if (e.rateLimited) {
+                    // Recusado antes de gravar: basta esperar a vez
+                    if (++refusals > MAX_REFUSALS) throw e
+                    limiter.slowDown()
+                    delay(backoff(minOf(refusals, 5)))
+                } else {
+                    if (++failures > MAX_RETRIES) throw e
+                    delay(backoff(failures))
+                    recover()?.let { return it }
                 }
             }
         }
@@ -244,11 +275,13 @@ class DriveClient(
     }
 
     private suspend fun createSession(source: UploadSource, parentId: String, existingId: String?): String =
-        authorized({
-            uploadRequest("resumable", existingId, metadata(source, parentId, existingId).toBody())
-                .header("X-Upload-Content-Type", mediaType(source.mimeType).toString())
-                .header("X-Upload-Content-Length", source.size.toString())
-        }) { it.header("Location") ?: throw TransientDriveException("O Drive não abriu a sessão de envio") }
+        writing {
+            authorized({
+                uploadRequest("resumable", existingId, metadata(source, parentId, existingId).toBody())
+                    .header("X-Upload-Content-Type", mediaType(source.mimeType).toString())
+                    .header("X-Upload-Content-Length", source.size.toString())
+            }, retry = false) { it.header("Location") ?: throw TransientDriveException("O Drive não abriu a sessão de envio") }
+        }
 
     private suspend fun queryStatus(session: String, size: Long): UploadState = retrying {
         uploadState(
@@ -336,7 +369,9 @@ class DriveClient(
         val reason = error?.optJSONArray("errors")?.optJSONObject(0)?.optString("reason").orEmpty()
         val code = response.code
         return when {
-            code == 408 || code == 429 || code >= 500 || reason in RATE_LIMIT_REASONS ->
+            code == 429 || reason in RATE_LIMIT_REASONS ->
+                TransientDriveException("Google Drive pediu para ir mais devagar", rateLimited = true)
+            code == 408 || code >= 500 ->
                 TransientDriveException("Google Drive ocupado (HTTP $code)")
             reason == "storageQuotaExceeded" -> DriveQuotaException()
             reason == "accessNotConfigured" ->
@@ -354,11 +389,13 @@ class DriveClient(
         id = getString("id"),
         name = optString("name"),
         md5 = optString("md5Checksum").ifEmpty { null },
-        isFolder = optString("mimeType") == FOLDER_MIME
+        isFolder = optString("mimeType") == FOLDER_MIME,
+        parentId = optJSONArray("parents")?.optString(0)
     )
 
     companion object {
-        private const val MAX_CONNECTIONS = 12
+        private const val MAX_CONNECTIONS = 20
+        private const val MAX_REFUSALS = 12
         private const val MAX_RETRIES = 4
         private const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private val JSON_TYPE = "application/json; charset=UTF-8".toMediaType()

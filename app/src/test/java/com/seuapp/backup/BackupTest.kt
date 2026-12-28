@@ -9,7 +9,9 @@ import com.seuapp.backup.data.remote.TokenProvider
 import com.seuapp.backup.data.remote.TransientDriveException
 import com.seuapp.backup.data.remote.UploadSource
 import com.seuapp.backup.domain.BackupPaths
+import com.seuapp.backup.data.local.BackupFileEntity
 import com.seuapp.backup.domain.FileBackup
+import com.seuapp.backup.domain.UploadQueues
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
@@ -166,6 +168,31 @@ class BackupTest {
     @Test fun `arquivo que sumiu do celular nao parece falha de rede`() {
         val src = UploadSource("foto.jpg", "image/jpeg", big.size.toLong(), 0) { throw java.io.FileNotFoundException() }
         assertThrows(java.io.FileNotFoundException::class.java) { runBlocking { newRun().backup(src, folder, null) } }
+    }
+
+    @Test fun `espera quando o drive pede para ir mais devagar`() {
+        drive.rateLimits = 7
+        send(byteArrayOf(1, 2, 3))
+        assertEquals(1, drive.files().size)
+    }
+
+    @Test fun `espaco livre e conta ilimitada`() = runBlocking {
+        val client = DriveClient(tokens, drive.server.url("/").toString().trimEnd('/'), retryDelayMs = 1)
+        assertEquals(null, client.freeSpace())
+        drive.limit = 1000
+        assertEquals(900L, client.freeSpace())
+    }
+
+    @Test fun `fila leva o importante e recente antes e separa grandes de pequenos`() {
+        fun f(path: String, type: String, size: Long, time: Long) = BackupFileEntity(path, path, path, type, size, time)
+        val queues = UploadQueues(listOf(
+            f("M/app/lixo.version", "application/octet-stream", 6, 99),
+            f("M/DCIM/antiga.jpg", "image/jpeg", 10, 1), f("M/DCIM/nova.jpg", "image/jpeg", 10, 9),
+            f("M/Download/nota.pdf", "application/pdf", 10, 5), f("M/DCIM/v.mp4", "video/mp4", 9_000_000, 3)
+        ))
+        assertEquals("M/DCIM/v.mp4", queues.next(true)!!.uriString)
+        val rest = generateSequence { queues.next(true) }.map { it.uriString }.toList()
+        assertEquals(listOf("M/DCIM/nova.jpg", "M/DCIM/antiga.jpg", "M/Download/nota.pdf", "M/app/lixo.version"), rest)
     }
 
     @Test fun `envios simultaneos criam cada pasta uma vez`() = runBlocking {

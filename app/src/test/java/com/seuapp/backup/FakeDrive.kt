@@ -31,6 +31,10 @@ class FakeDrive : Dispatcher() {
     /** Se definido, o Drive guarda só esta quantidade de bytes do próximo envio. */
     var partialAccept: Long? = null
     var createError: MockResponse? = null
+    /** Quantas criações o Drive ainda vai recusar por excesso de ritmo. */
+    var rateLimits = 0
+    var limit: Long? = null
+    var latencyMs = 0L
 
     fun path(node: Node): String = (nodes[node.parent]?.let { path(it) + "/" } ?: "") + node.name
     fun files() = nodes.values.filter { !it.folder }.associate { path(it) to it }
@@ -42,7 +46,9 @@ class FakeDrive : Dispatcher() {
         requests++
         if (url.encodedPath == "/session") return chunk(request, url.queryParameter("id")!!)
         if (request.getHeader("Authorization") != "Bearer $validToken") return MockResponse().setResponseCode(401)
+        if (request.method != "GET" && rateLimits > 0) { rateLimits--; return error(403, "userRateLimitExceeded") }
         return when {
+            url.encodedPath == "/drive/v3/about" -> ok(JSONObject().put("storageQuota", JSONObject().put("usage", "100").apply { limit?.let { put("limit", "$it") } }))
             url.encodedPath == "/drive/v3/files" && request.method == "GET" -> list(url.queryParameter("q")!!, url.queryParameter("pageToken"))
             url.encodedPath == "/drive/v3/files" -> {
                 val meta = JSONObject(request.body.readUtf8())
@@ -108,20 +114,21 @@ class FakeDrive : Dispatcher() {
 
     /** Duas entradas por página, para exercitar a paginação. */
     private fun list(q: String, page: String?): MockResponse {
-        val parent = Regex("'([^']+)' in parents").find(q)!!.groupValues[1]
+        val parent = Regex("'([^']+)' in parents").find(q)?.groupValues?.get(1)
+        val onlyFolders = "mimeType =" in q
         val name = Regex("name = '([^']+)'").find(q)?.groupValues?.get(1)
-        val all = nodes.values.filter { it.parent == parent && (name == null || it.name == name) }
+        val all = nodes.values.filter { (parent == null || it.parent == parent) && (!onlyFolders || it.folder) && (name == null || it.name == name) }
         val from = page?.toInt() ?: 0
         val body = JSONObject().put("files", JSONArray(all.drop(from).take(2).map { json(it) }))
         if (from + 2 < all.size) body.put("nextPageToken", "${from + 2}")
         return ok(body)
     }
 
-    private fun json(n: Node) = JSONObject().put("id", n.id).put("name", n.name)
+    private fun json(n: Node) = JSONObject().put("id", n.id).put("name", n.name).put("parents", JSONArray().put(n.parent))
         .put("mimeType", if (n.folder) "application/vnd.google-apps.folder" else "application/octet-stream")
         .apply { if (!n.folder) put("md5Checksum", md5(n.data)) }
 
-    private fun ok(body: JSONObject) = MockResponse().setBody(body.toString())
+    private fun ok(body: JSONObject) = MockResponse().setBody(body.toString()).setHeadersDelay(latencyMs, java.util.concurrent.TimeUnit.MILLISECONDS)
 
     companion object {
         fun md5(data: ByteArray) = MessageDigest.getInstance("MD5").digest(data).joinToString("") { "%02x".format(it) }

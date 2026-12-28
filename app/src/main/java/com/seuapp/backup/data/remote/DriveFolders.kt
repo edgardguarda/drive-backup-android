@@ -5,42 +5,54 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
 class DriveFolder(val id: String, children: List<RemoteFile>) {
-    internal val folders = HashMap<String, String>()
     val files = ConcurrentHashMap<String, RemoteFile>()
 
     init {
-        for (child in children) {
-            if (child.isFolder) folders.putIfAbsent(child.name, child.id) else files.putIfAbsent(child.name, child)
-        }
+        for (child in children) if (!child.isFolder) files.putIfAbsent(child.name, child)
     }
 }
 
 /**
- * Espelha no Drive a estrutura de pastas do celular. Cada pasta é listada uma vez por execução, então o
- * app sabe o que já está lá mesmo depois de reinstalado, ou se algo foi apagado no Drive.
+ * Espelha no Drive a estrutura de pastas do celular. As pastas são conhecidas de uma vez só e os arquivos
+ * de cada uma são listados quando preciso, então o app sabe o que já está lá mesmo depois de reinstalado.
+ * Pastas diferentes são preparadas ao mesmo tempo: só espera quem precisa da mesma.
  */
 class DriveFolders(private val client: DriveClient, private val rootName: String = "DriveBackup") {
-    private val mutex = Mutex()
-    private val cache = HashMap<List<String>, DriveFolder>()
+    private class Slot<T : Any> {
+        private val mutex = Mutex()
+        @Volatile private var value: T? = null
 
-    suspend fun resolve(path: List<String>): DriveFolder = mutex.withLock {
-        var current = cache[emptyList()] ?: run {
-            val id = client.findRootFolder(rootName)
-            load(emptyList(), id ?: client.createFolder(rootName, null), isNew = id == null)
-        }
-        for (depth in 1..path.size) {
-            val key = path.subList(0, depth).toList()
-            val name = key.last()
-            val parent = current
-            current = cache[key] ?: run {
-                val id = parent.folders[name]
-                val folderId = id ?: client.createFolder(name, parent.id).also { parent.folders[name] = it }
-                load(key, folderId, isNew = id == null)
-            }
-        }
-        current
+        suspend fun get(load: suspend () -> T): T = value ?: mutex.withLock { value ?: load().also { value = it } }
     }
 
-    private suspend fun load(key: List<String>, id: String, isNew: Boolean): DriveFolder =
-        DriveFolder(id, if (isNew) emptyList() else client.listChildren(id)).also { cache[key] = it }
+    private class FolderId(val id: String, val isNew: Boolean)
+
+    private val index = Slot<Map<String, Map<String, String>>>()
+    private val ids = ConcurrentHashMap<List<String>, Slot<FolderId>>()
+    private val folders = ConcurrentHashMap<List<String>, Slot<DriveFolder>>()
+
+    suspend fun resolve(path: List<String>): DriveFolder {
+        val key = path.toList()
+        return folders.getOrPut(key) { Slot() }.get {
+            val folder = folderId(key)
+            DriveFolder(folder.id, if (folder.isNew) emptyList() else client.listChildren(folder.id))
+        }
+    }
+
+    private suspend fun folderId(path: List<String>): FolderId = ids.getOrPut(path) { Slot() }.get {
+        val name = path.lastOrNull() ?: rootName
+        val parent = if (path.isEmpty()) null else folderId(path.dropLast(1))
+        val existing = when {
+            parent == null -> client.findRootFolder(rootName)
+            parent.isNew -> null
+            else -> existingFolders()[parent.id]?.get(name)
+        }
+        if (existing != null) FolderId(existing, false) else FolderId(client.createFolder(name, parent?.id), true)
+    }
+
+    /** Pasta mãe -> nome -> id, de todas as pastas criadas pelo app. */
+    private suspend fun existingFolders() = index.get {
+        client.listFolders().groupBy { it.parentId.orEmpty() }
+            .mapValues { (_, list) -> list.asReversed().associate { it.name to it.id } }
+    }
 }

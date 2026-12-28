@@ -31,7 +31,11 @@ sealed interface BackupActivity {
         val fileName: String? = null,
         val bytesDone: Long = 0,
         val bytesTotal: Long = 0,
-        val bytesPerSecond: Long = 0
+        val bytesPerSecond: Long = 0,
+        /** -1 enquanto não dá para estimar. */
+        val secondsLeft: Long = -1,
+        /** Espaço livre no Drive no começo do envio, ou -1 se for ilimitado. */
+        val driveFree: Long = -1
     ) : BackupActivity
 }
 
@@ -132,7 +136,9 @@ object BackupScheduler {
                         fileName = getString(BackupWorker.KEY_FILE),
                         bytesDone = getLong(BackupWorker.KEY_BYTES_DONE, 0),
                         bytesTotal = getLong(BackupWorker.KEY_BYTES_TOTAL, 0),
-                        bytesPerSecond = getLong(BackupWorker.KEY_SPEED, 0)
+                        bytesPerSecond = getLong(BackupWorker.KEY_SPEED, 0),
+                        secondsLeft = getLong(BackupWorker.KEY_SECONDS_LEFT, -1),
+                        driveFree = getLong(BackupWorker.KEY_DRIVE_FREE, -1)
                     )
                 }
                 oneTime.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 } -> BackupActivity.Retrying
