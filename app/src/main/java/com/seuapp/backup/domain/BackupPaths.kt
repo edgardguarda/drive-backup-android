@@ -22,6 +22,24 @@ object BackupPaths {
         return listOf(clean("${displayName ?: "Pasta"} ($tag)"))
     }
 
+    /** Mesma estrutura do seletor do Android, a partir do caminho: /storage/emulated/0/DCIM. */
+    fun fileSegments(path: String): List<String> {
+        val parts = path.split('/').filter { it.isNotBlank() }
+        val (volume, rest) = when {
+            parts.take(2) == listOf("storage", "emulated") -> "Armazenamento interno" to parts.drop(3)
+            parts.firstOrNull() == "storage" && parts.size >= 2 -> "Cartão SD ${parts[1]}" to parts.drop(2)
+            else -> "Outros" to parts
+        }
+        return listOf(volume) + rest
+    }
+
+    fun isInside(child: List<String>, parent: List<String>) =
+        child.size >= parent.size && child.subList(0, parent.size) == parent
+
+    /** O Android não deixa nenhum app ler estas pastas; as ocultas guardam cache e lixeira. */
+    fun shouldSkipFolder(segments: List<String>): Boolean =
+        segments.last().startsWith(".") || segments.drop(1).let { it == listOf("Android", "data") || it == listOf("Android", "obb") }
+
     fun label(authority: String?, treeDocumentId: String): String {
         val segments = rootSegments(authority, treeDocumentId, null)
         return if (authority == EXTERNAL_STORAGE) segments.drop(1).ifEmpty { segments }.joinToString("/")

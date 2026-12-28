@@ -48,12 +48,11 @@ interface BackupDao {
     suspend fun deleteUnder(prefix: String)
 
     @Query(
-        "UPDATE backup_files SET status = 'UPLOADING', bytesUploaded = :bytesUploaded, " +
-            "uploadSessionUri = :sessionUri, lastError = NULL, updatedAt = :updatedAt WHERE uriString = :uriString"
+        "UPDATE backup_files SET status = 'UPLOADING', uploadSessionUri = :sessionUri, " +
+            "lastError = NULL, updatedAt = :updatedAt WHERE uriString = :uriString"
     )
-    suspend fun updateProgress(
+    suspend fun saveSession(
         uriString: String,
-        bytesUploaded: Long,
         sessionUri: String,
         updatedAt: Long = System.currentTimeMillis()
     )

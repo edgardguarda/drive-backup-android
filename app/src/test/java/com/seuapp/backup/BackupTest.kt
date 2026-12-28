@@ -39,8 +39,8 @@ class BackupTest {
 
     /** Uma instância nova equivale a uma nova execução do backup (ou ao app reinstalado). */
     private fun newRun(): FileBackup {
-        val client = DriveClient(tokens, drive.server.url("/").toString().trimEnd('/'), KB256, retryDelayMs = 1)
-        return FileBackup(client, DriveFolders(client))
+        val client = DriveClient(tokens, drive.server.url("/").toString().trimEnd('/'), retryDelayMs = 1)
+        return FileBackup(client, DriveFolders(client), smallLimit = KB256)
     }
 
     /** Devolve no máximo 1000 bytes por leitura, como fazem alguns provedores de arquivos do Android. */
@@ -52,16 +52,31 @@ class BackupTest {
         UploadSource(name, "image/jpeg", data.size.toLong(), 1_700_000_000_000, open)
 
     private fun send(data: ByteArray, run: FileBackup = newRun(), session: String? = null, path: List<String> = folder) =
-        runBlocking { run.backup(source(data), path, session) { s, _ -> lastSession = s } }
+        runBlocking { run.backup(source(data), path, session, onSession = { lastSession = it }) }
 
     private var lastSession: String? = null
     private val big = Random(1).nextBytes(KB256 * 3 + 12_345)
     private val stored get() = drive.files().getValue("DriveBackup/Celular/Armazenamento interno/DCIM/foto.jpg").data
 
-    @Test fun `mantem as subpastas e envia em blocos completos`() {
+    @Test fun `mantem as subpastas e envia o grande em um fluxo so`() {
         send(big)
         assertArrayEquals(big, stored)
-        assertEquals(4, drive.chunkRequests)
+        assertEquals(1, drive.chunkRequests)
+    }
+
+    @Test fun `arquivo pequeno usa uma unica requisicao`() {
+        val run = newRun()
+        send(byteArrayOf(1, 2, 3), run)
+        val before = drive.requests
+        runBlocking { run.backup(source(byteArrayOf(9), "outra.jpg"), folder, null) }
+        assertEquals(1, drive.requests - before)
+    }
+
+    @Test fun `resposta perdida nao duplica o arquivo pequeno`() {
+        drive.loseNextAnswer = true
+        send(byteArrayOf(1, 2, 3))
+        assertEquals(1, drive.files().size)
+        assertEquals(1, drive.uploads)
     }
 
     @Test fun `arquivo vazio e tamanho exato do bloco`() {
@@ -91,33 +106,33 @@ class BackupTest {
     }
 
     @Test fun `conexao cai no meio e o envio continua`() {
-        drive.onChunk = { if (it == 2 || it == 3) FakeDrive.dropped() else null }
+        drive.onChunk = { if (it <= 2) FakeDrive.dropped() else null }
         send(big)
         assertArrayEquals(big, stored)
         assertEquals(1, drive.uploads)
     }
 
-    @Test fun `drive aceita so parte do bloco`() {
-        drive.partialAccept = 100_000
-        // O próximo bloco parte do byte confirmado
-        drive.onChunk = { null }
-        send(Random(3).nextBytes(KB256))
-        assertEquals(KB256, stored.size)
+    @Test fun `continua do ponto que o drive confirmou`() {
+        drive.partialAccept = KB256 + 100L
+        send(big)
+        assertArrayEquals(big, stored)
+        assertEquals(2, drive.chunkRequests)
     }
 
     @Test fun `retoma em outra execucao sem reenviar o que ja foi`() {
-        drive.onChunk = { if (it > 2) FakeDrive.error(503, "backendError") else null }
+        drive.partialAccept = KB256 * 2L
+        drive.onChunk = { if (it > 1) FakeDrive.error(503, "backendError") else null }
         assertThrows(TransientDriveException::class.java) { send(big) }
-        val before = drive.chunkRequests
         drive.onChunk = { null }
-        send(big, session = lastSession)
-        assertEquals(2, drive.chunkRequests - before)
+        var bytes = 0L
+        runBlocking { newRun().backup(source(big), folder, lastSession, onBytes = { bytes += it }) }
+        assertEquals(big.size - KB256 * 2L, bytes)
         assertEquals(1, drive.uploads)
         assertArrayEquals(big, stored)
     }
 
     @Test fun `sessao vencida recomeca do zero`() {
-        drive.onChunk = { if (it > 2) FakeDrive.error(503, "backendError") else null }
+        drive.onChunk = { FakeDrive.error(503, "backendError") }
         assertThrows(TransientDriveException::class.java) { send(big) }
         drive.onChunk = { null }
         drive.expireSessions()
@@ -144,14 +159,19 @@ class BackupTest {
     @Test fun `arquivo que encolheu durante o envio`() {
         val src = UploadSource("foto.jpg", "image/jpeg", big.size.toLong(), 0) { Trickle(big.copyOf(KB256 + 10)) }
         assertThrows(FileChangedException::class.java) {
-            runBlocking { newRun().backup(src, folder, null) { _, _ -> } }
+            runBlocking { newRun().backup(src, folder, null) }
         }
+    }
+
+    @Test fun `arquivo que sumiu do celular nao parece falha de rede`() {
+        val src = UploadSource("foto.jpg", "image/jpeg", big.size.toLong(), 0) { throw java.io.FileNotFoundException() }
+        assertThrows(java.io.FileNotFoundException::class.java) { runBlocking { newRun().backup(src, folder, null) } }
     }
 
     @Test fun `envios simultaneos criam cada pasta uma vez`() = runBlocking {
         val run = newRun()
         (1..30).map { i ->
-            async { run.backup(source(byteArrayOf(i.toByte()), "f$i.jpg"), folder + "sub${i % 3}", null) { _, _ -> } }
+            async { run.backup(source(byteArrayOf(i.toByte()), "f$i.jpg"), folder + "sub${i % 3}", null) }
         }.awaitAll()
         assertEquals(30, drive.files().size)
         assertEquals(7, drive.nodes.values.count { it.folder })
@@ -163,6 +183,10 @@ class BackupTest {
         assertEquals(listOf("Cartão SD 1A2B-3C4D", "DCIM"), BackupPaths.rootSegments(ext, "1A2B-3C4D:DCIM", "DCIM"))
         assertEquals("DCIM/Camera", BackupPaths.label(ext, "primary:DCIM/Camera"))
         assertEquals("Galaxy S23 (9f3c)", BackupPaths.deviceFolder("Galaxy S23", "abcd9f3c"))
+        assertEquals(listOf("Armazenamento interno", "Download"), BackupPaths.fileSegments("/storage/emulated/0/Download"))
+        assertEquals(listOf("Cartão SD 1A2B-3C4D", "DCIM"), BackupPaths.fileSegments("/storage/1A2B-3C4D/DCIM"))
+        assertTrue(BackupPaths.shouldSkipFolder(BackupPaths.fileSegments("/storage/emulated/0/Android/data")))
+        assertTrue(!BackupPaths.shouldSkipFolder(BackupPaths.fileSegments("/storage/emulated/0/Android/media")))
         assertTrue(BackupPaths.shouldSkip(".trashed-123-foto.jpg"))
     }
 

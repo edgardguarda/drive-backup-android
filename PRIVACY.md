@@ -6,7 +6,8 @@ O DriveBackup é um app Android que copia arquivos do seu celular para o seu pr�
 
 ## O que o app acessa
 
-- **Arquivos do celular:** somente as pastas e os arquivos que você escolhe.
+- **Arquivos do celular:** somente as pastas e os arquivos que você escolhe. Para mostrar as pastas e ler as escolhidas, o app pede ao Android a permissão "Acesso a todos os arquivos". Ele não envia nada de fora das pastas escolhidas, e não altera nem apaga arquivos do celular.
+- **Aviso de fotos novas:** com o backup automático ligado, o Android avisa o app quando há mídia nova, para o backup começar logo.
 - **Google Drive:** somente os arquivos e as pastas que o próprio app criou (permissão `drive.file`). O app não vê o restante do seu Drive.
 - **Identificação do aparelho:** o modelo e os 4 últimos caracteres do identificador do Android, usados apenas no nome da pasta de backup, para separar um aparelho do outro.
 

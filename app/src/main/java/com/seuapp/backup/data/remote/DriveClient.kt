@@ -6,19 +6,26 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -43,17 +50,16 @@ class UploadSource(
 class DriveClient(
     private val tokens: TokenProvider,
     private val baseUrl: String = "https://www.googleapis.com",
-    private val chunkSize: Int = 8 * 1024 * 1024,
     private val retryDelayMs: Long = 1_000
 ) {
-    init {
-        require(chunkSize % CHUNK_MULTIPLE == 0) { "O Drive exige blocos múltiplos de 256 KB" }
-    }
-
     private val http = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
+        // Uma conexão por envio: no HTTP/2 todos dividiriam a mesma e ficariam mais lentos
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(Dispatcher().apply { maxRequestsPerHost = MAX_CONNECTIONS })
+        .connectionPool(ConnectionPool(MAX_CONNECTIONS, 2, TimeUnit.MINUTES))
         .followRedirects(false) // 308 é resposta normal do upload resumível
         .build()
 
@@ -94,111 +100,155 @@ class DriveClient(
         return result
     }
 
-    // ---------- Upload resumível ----------
+    // ---------- Upload ----------
+
+    /** Arquivo pequeno: dados e nome em uma única requisição, sem abrir sessão. */
+    suspend fun uploadSmall(source: UploadSource, data: ByteArray, md5: String, parentId: String, existingId: String?): RemoteFile {
+        val body = MultipartBody.Builder().setType(RELATED)
+            .addPart(metadata(source, parentId, existingId).toBody())
+            .addPart(data.toRequestBody(mediaType(source.mimeType)))
+            .build().sentOnce()
+        var failures = 0
+        while (true) {
+            try {
+                return authorized({ uploadRequest("multipart", existingId, body) }, retry = false) { json(it).toRemoteFile() }
+            } catch (e: TransientDriveException) {
+                if (++failures > MAX_RETRIES) throw e
+                delay(backoff(failures))
+                // A resposta pode ter se perdido depois de o Drive gravar: confere antes de criar outro igual
+                if (existingId == null) {
+                    listChildren(parentId).firstOrNull { it.name == source.name && it.md5 == md5 }?.let { return it }
+                }
+            }
+        }
+    }
+
+    /** Impede o OkHttp de repetir o envio por conta própria, o que criaria arquivos duplicados. */
+    private fun RequestBody.sentOnce(): RequestBody = let { body ->
+        object : RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+            override fun isOneShot() = true
+        }
+    }
+
+    class Uploaded(val file: RemoteFile, val sentMd5: String?)
 
     /**
-     * Envia o arquivo em blocos e devolve o que ficou no Drive.
-     * [existingId] atualiza um arquivo que já está lá (o Drive guarda a versão anterior no histórico).
-     * [resumeSession] continua um envio interrompido. [onProgress] recebe a sessão e os bytes confirmados.
+     * Arquivo grande: envia direto do disco em um fluxo contínuo. Se a conexão cair, pergunta ao Drive
+     * até onde chegou e continua dali. [resumeSession] retoma um envio de outra execução.
      */
-    suspend fun upload(
+    suspend fun uploadLarge(
         source: UploadSource,
         parentId: String,
         existingId: String?,
         resumeSession: String?,
-        onProgress: suspend (session: String, sent: Long) -> Unit
-    ): RemoteFile = withContext(Dispatchers.IO) {
-        var session = resumeSession
+        onSession: suspend (String) -> Unit,
+        onBytes: (Long) -> Unit
+    ): Uploaded {
         var offset = 0L
-
+        var session = resumeSession
         if (session != null) {
             when (val state = queryStatus(session, source.size)) {
-                is UploadState.Done -> return@withContext state.file
+                is UploadState.Done -> return Uploaded(state.file, null)
                 is UploadState.Partial -> offset = state.offset
                 UploadState.Expired -> session = null
             }
         }
-        val active = session ?: createSession(source, parentId, existingId)
-        onProgress(active, offset)
-
-        if (source.size == 0L) {
-            val request = Request.Builder().url(active).put(EMPTY_BODY).build()
-            return@withContext when (val state = retrying { uploadState(request) }) {
-                is UploadState.Done -> state.file
-                else -> throw TransientDriveException("O Drive não confirmou o arquivo vazio")
-            }
-        }
-
-        val buffer = ByteArray(minOf(chunkSize.toLong(), source.size).toInt())
+        val active = session ?: createSession(source, parentId, existingId).also { onSession(it) }
         var failures = 0
         while (true) {
-            // Cada volta abre o arquivo a partir do ponto que o Drive confirmou
-            val input = source.open()
-            try {
-                input.skipFully(offset)
-                var inSync = true
-                while (inSync) {
-                    val wanted = minOf(buffer.size.toLong(), source.size - offset).toInt()
-                    if (wanted <= 0) throw TransientDriveException("O Drive não confirmou o fim do envio")
-                    if (input.readFully(buffer, wanted) < wanted) throw FileChangedException()
-
-                    val request = Request.Builder().url(active)
-                        .header("Content-Range", "bytes $offset-${offset + wanted - 1}/${source.size}")
-                        .put(buffer.toRequestBody(source.mimeType.toMediaTypeOrNull(), 0, wanted))
-                        .build()
-
-                    var failed = false
-                    val state = try {
-                        uploadState(request)
-                    } catch (e: TransientDriveException) {
-                        if (++failures > MAX_RETRIES) throw e
-                        delay(backoff(failures))
-                        failed = true
-                        queryStatus(active, source.size)
-                    }
-                    when (state) {
-                        is UploadState.Done -> return@withContext state.file
-                        UploadState.Expired -> throw TransientDriveException("A sessão de envio expirou")
-                        is UploadState.Partial -> {
-                            if (state.offset != offset + wanted) inSync = false
-                            if (state.offset > offset) {
-                                failures = 0
-                            } else if (!failed && ++failures > MAX_RETRIES) {
-                                throw TransientDriveException("O envio não avançou")
-                            }
-                            offset = state.offset
-                            onProgress(active, offset)
-                        }
-                    }
+            if (offset >= source.size) throw TransientDriveException("O Drive não confirmou o fim do envio")
+            val body = FileBody(source, offset, mediaType(source.mimeType), onBytes)
+            val request = Request.Builder().url(active)
+                .header("Content-Range", "bytes $offset-${source.size - 1}/${source.size}")
+                .put(body).build()
+            val state = try {
+                uploadState(request)
+            } catch (e: TransientDriveException) {
+                if (failures >= MAX_RETRIES) throw e
+                delay(backoff(failures + 1))
+                queryStatus(active, source.size)
+            }
+            when (state) {
+                is UploadState.Done -> return Uploaded(state.file, body.md5OrNull())
+                UploadState.Expired -> throw TransientDriveException("A sessão de envio expirou")
+                is UploadState.Partial -> {
+                    if (state.offset > offset) failures = 0
+                    else if (++failures > MAX_RETRIES) throw TransientDriveException("O envio não avançou")
+                    offset = state.offset
                 }
-            } finally {
-                input.close()
             }
         }
-        @Suppress("UNREACHABLE_CODE")
-        error("inalcançável")
     }
 
-    private suspend fun createSession(source: UploadSource, parentId: String, existingId: String?): String {
-        val meta = JSONObject()
-        if (source.lastModified > 0) {
-            meta.put("modifiedTime", Instant.ofEpochMilli(source.lastModified).toString())
+    /** Lê o arquivo enquanto envia, sem carregá-lo na memória, e calcula o MD5 no caminho. */
+    private class FileBody(
+        private val source: UploadSource,
+        private val offset: Long,
+        private val type: MediaType,
+        private val onBytes: (Long) -> Unit
+    ) : RequestBody() {
+        private val digest = if (offset == 0L) MessageDigest.getInstance("MD5") else null
+        @Volatile private var complete = false
+        /** Problema no arquivo do celular, para não ser confundido com falha de rede. */
+        @Volatile var localError: Exception? = null
+
+        override fun contentType() = type
+        override fun contentLength() = source.size - offset
+        override fun isOneShot() = true
+
+        override fun writeTo(sink: BufferedSink) {
+            val input = local { source.open().also { it.skipFully(offset) } }
+            input.use {
+                val buffer = ByteArray(128 * 1024)
+                var left = contentLength()
+                while (left > 0) {
+                    val read = local {
+                        val count = it.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
+                        if (count < 0) throw FileChangedException()
+                        count
+                    }
+                    digest?.update(buffer, 0, read)
+                    sink.write(buffer, 0, read)
+                    left -= read
+                    onBytes(read.toLong())
+                }
+            }
+            complete = true
         }
-        if (existingId == null) {
-            meta.put("name", source.name).put("parents", JSONArray().put(parentId))
+
+        fun md5OrNull() = if (complete) digest?.digest()?.toHex() else null
+
+        private inline fun <T> local(block: () -> T): T = try {
+            block()
+        } catch (e: Exception) {
+            localError = e
+            throw IOException("Falha ao ler o arquivo", e)
         }
+    }
+
+    private fun metadata(source: UploadSource, parentId: String, existingId: String?) = JSONObject().apply {
+        if (source.lastModified > 0) put("modifiedTime", Instant.ofEpochMilli(source.lastModified).toString())
+        if (existingId == null) put("name", source.name).put("parents", JSONArray().put(parentId))
+    }
+
+    private fun uploadRequest(type: String, existingId: String?, body: RequestBody): Request.Builder {
         val path = if (existingId == null) "files" else "files/$existingId"
         val url = "$baseUrl/upload/drive/v3/$path".toHttpUrl().newBuilder()
-            .addQueryParameter("uploadType", "resumable")
+            .addQueryParameter("uploadType", type)
             .addQueryParameter("fields", "id,name,md5Checksum,mimeType")
             .build()
-        return authorized({
-            Request.Builder().url(url)
-                .header("X-Upload-Content-Type", source.mimeType)
-                .header("X-Upload-Content-Length", source.size.toString())
-                .method(if (existingId == null) "POST" else "PATCH", meta.toBody())
-        }) { it.header("Location") ?: throw TransientDriveException("O Drive não abriu a sessão de envio") }
+        return Request.Builder().url(url).method(if (existingId == null) "POST" else "PATCH", body)
     }
+
+    private suspend fun createSession(source: UploadSource, parentId: String, existingId: String?): String =
+        authorized({
+            uploadRequest("resumable", existingId, metadata(source, parentId, existingId).toBody())
+                .header("X-Upload-Content-Type", mediaType(source.mimeType).toString())
+                .header("X-Upload-Content-Length", source.size.toString())
+        }) { it.header("Location") ?: throw TransientDriveException("O Drive não abriu a sessão de envio") }
 
     private suspend fun queryStatus(session: String, size: Long): UploadState = retrying {
         uploadState(
@@ -225,11 +275,11 @@ class DriveClient(
 
     // ---------- HTTP ----------
 
-    private suspend fun <T> authorized(build: () -> Request.Builder, parse: (Response) -> T): T {
+    private suspend fun <T> authorized(build: () -> Request.Builder, retry: Boolean = true, parse: (Response) -> T): T {
         var renewed = false
         while (true) {
             val token = tokens.token()
-            val result = retrying {
+            val attempt = suspend {
                 execute(build().header("Authorization", "Bearer $token").build()) { response ->
                     when {
                         response.isSuccessful -> Result.success(parse(response))
@@ -238,6 +288,7 @@ class DriveClient(
                     }
                 }
             }
+            val result = if (retry) retrying(attempt) else attempt()
             if (result != null) return result.getOrThrow()
             tokens.invalidate(token)
             if (renewed) throw DriveAuthException()
@@ -273,6 +324,7 @@ class DriveClient(
             }
             response.use(parse)
         } catch (e: IOException) {
+            (request.body as? FileBody)?.localError?.let { throw it }
             throw TransientDriveException("Sem conexão com o Google Drive", e)
         } catch (e: JSONException) {
             throw TransientDriveException("Resposta inesperada do Google Drive", e)
@@ -306,16 +358,21 @@ class DriveClient(
     )
 
     companion object {
-        const val CHUNK_MULTIPLE = 256 * 1024
+        private const val MAX_CONNECTIONS = 12
         private const val MAX_RETRIES = 4
         private const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private val JSON_TYPE = "application/json; charset=UTF-8".toMediaType()
+        private val RELATED = "multipart/related".toMediaType()
+        private val BINARY = "application/octet-stream".toMediaType()
+        private fun mediaType(type: String) = type.toMediaTypeOrNull() ?: BINARY
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
         private val RATE_LIMIT_REASONS = setOf("rateLimitExceeded", "userRateLimitExceeded")
     }
 }
 
-/** Uma leitura pode devolver menos do que o pedido; o Drive precisa do bloco completo. */
+internal fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
+
+/** Uma leitura pode devolver menos do que o pedido. */
 internal fun InputStream.readFully(buffer: ByteArray, count: Int): Int {
     var total = 0
     while (total < count) {

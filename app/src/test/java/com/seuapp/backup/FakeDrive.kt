@@ -1,5 +1,6 @@
 package com.seuapp.backup
 
+import okhttp3.MultipartReader
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -24,7 +25,10 @@ class FakeDrive : Dispatcher() {
     var chunkRequests = 0
     /** Ação para o n-ésimo bloco recebido (a partir de 1). */
     var onChunk: (Int) -> MockResponse? = { null }
-    /** Se definido, o Drive guarda só esta quantidade de bytes do próximo bloco. */
+    var requests = 0
+    /** Grava o arquivo pequeno mas derruba a conexão antes de responder. */
+    var loseNextAnswer = false
+    /** Se definido, o Drive guarda só esta quantidade de bytes do próximo envio. */
     var partialAccept: Long? = null
     var createError: MockResponse? = null
 
@@ -35,6 +39,7 @@ class FakeDrive : Dispatcher() {
     @Synchronized
     override fun dispatch(request: RecordedRequest): MockResponse {
         val url = request.requestUrl!!
+        requests++
         if (url.encodedPath == "/session") return chunk(request, url.queryParameter("id")!!)
         if (request.getHeader("Authorization") != "Bearer $validToken") return MockResponse().setResponseCode(401)
         return when {
@@ -45,6 +50,7 @@ class FakeDrive : Dispatcher() {
             }
             else -> {
                 createError?.let { return it }
+                if (url.queryParameter("uploadType") == "multipart") return small(request, url.pathSegments.last().takeIf { it != "files" })
                 val meta = JSONObject(request.body.readUtf8())
                 val fileId = url.pathSegments.last().takeIf { it != "files" }
                 val id = "s${++counter}"
@@ -54,6 +60,19 @@ class FakeDrive : Dispatcher() {
                 MockResponse().setHeader("Location", server.url("/session?id=$id"))
             }
         }
+    }
+
+    private fun small(request: RecordedRequest, fileId: String?): MockResponse {
+        val type = request.getHeader("Content-Type")!!
+        check(type.startsWith("multipart/related"))
+        val reader = MultipartReader(request.body, type.substringAfter("boundary="))
+        val meta = JSONObject(reader.nextPart()!!.body.readUtf8())
+        val data = reader.nextPart()!!.body.readByteArray()
+        val node = fileId?.let { nodes[it]!! } ?: add(meta.getString("name"), meta.getJSONArray("parents").getString(0), false)
+        node.data = data
+        uploads++
+        if (loseNextAnswer) { loseNextAnswer = false; return dropped() }
+        return ok(json(node))
     }
 
     private fun chunk(request: RecordedRequest, id: String): MockResponse {

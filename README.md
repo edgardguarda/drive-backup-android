@@ -3,14 +3,14 @@
 Projeto Android completo em **Kotlin + Jetpack Compose**, pronto para compilar e gerar o **APK** (no Android Studio ou automaticamente via GitHub Actions) e preparado para as regras da **Google Play Store**.
 
 ## O que o app faz
-- **Escolha de pastas** pelo seletor do Android, com atalhos para câmera, imagens, documentos e WhatsApp.
+- **Escolha de pastas dentro do app:** Câmera, Downloads, WhatsApp, o celular inteiro ou qualquer pasta, inclusive no cartão SD.
 - **Mesma estrutura no Drive:** `DriveBackup/<aparelho>/Armazenamento interno/DCIM/Camera/...`, uma pasta por aparelho.
 - **Só envia o que mudou:** arquivo igual é ignorado (MD5) e arquivo alterado atualiza o que já está no Drive, inclusive após reinstalar o app.
 - **Nada é apagado no Drive:** remover um arquivo do celular não remove o backup.
-- **Upload resumível** em blocos de 8 MB, com 3 envios simultâneos, novas tentativas e renovação do login.
-- **Automático a cada 6 horas**, só no Wi-Fi se preferir, com aviso quando algo precisa de atenção.
+- **Envio rápido:** 6 arquivos por vez, cada um na própria conexão. Os pequenos vão em uma única requisição e os grandes em fluxo contínuo, com retomada.
+- **Automático:** verifica a cada hora, logo após fotos ou vídeos novos e ao abrir o app.
 
-Limites do Android: o seletor não libera a raiz do armazenamento, a pasta Download inteira nem `Android/data`. Escolha subpastas.
+O app usa a permissão "Acesso a todos os arquivos". Sem ela, dá para usar o seletor do Android, com mais limites. Pastas ocultas, `Android/data` e `Android/obb` ficam de fora.
 
 ## Onde está cada parte
 - `data/remote/DriveClient.kt`: API do Drive e upload resumível. `DriveFolders.kt`: estrutura de pastas.

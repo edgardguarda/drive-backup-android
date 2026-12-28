@@ -3,9 +3,10 @@ package com.seuapp.backup.ui
 import android.net.Uri
 import android.text.format.DateUtils
 import android.text.format.Formatter
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,8 +15,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -42,21 +43,28 @@ import androidx.compose.ui.unit.dp
 import com.seuapp.backup.data.local.BackupFileEntity
 import com.seuapp.backup.data.local.BackupStats
 import com.seuapp.backup.data.local.BackupStatus
+import com.seuapp.backup.domain.BackupRoots
 import com.seuapp.backup.worker.BackupActivity
 
-/** Atalhos que abrem o seletor já na pasta certa. */
+/** Pastas mais comuns, a partir da raiz da memória interna. */
 private val SHORTCUTS = listOf(
     "Câmera" to "DCIM",
     "Imagens" to "Pictures",
+    "Vídeos" to "Movies",
+    "Downloads" to "Download",
     "Documentos" to "Documents",
-    "WhatsApp" to "Android/media/com.whatsapp/WhatsApp/Media"
+    "WhatsApp" to "Android/media/com.whatsapp/WhatsApp/Media",
+    "Celular inteiro" to ""
 )
 
 class BackupActions(
     val connect: () -> Unit = {},
-    val pickFolder: (startPath: String?) -> Unit = {},
+    val addShortcut: (path: String) -> Unit = {},
+    val pickFolder: () -> Unit = {},
+    val allowStorage: () -> Unit = {},
     val removeFolder: (Uri) -> Unit = {},
     val runNow: () -> Unit = {},
+    val runNowOnAnyNetwork: () -> Unit = {},
     val stop: () -> Unit = {},
     val setAutoBackup: (Boolean) -> Unit = {},
     val setWifiOnly: (Boolean) -> Unit = {},
@@ -84,7 +92,7 @@ fun BackupScreen(state: UiState, actions: BackupActions) {
         ) {
             item { StatusCard(state, actions) }
             state.setupSha1?.let { item { SetupCard(it, actions) } }
-            item { FoldersCard(state.settings.folders, actions) }
+            item { FoldersCard(state.settings, actions) }
             item { OptionsCard(state.settings, actions) }
             item { SendCard(actions) }
             if (state.recent.isNotEmpty()) {
@@ -122,13 +130,8 @@ private fun StatusCard(state: UiState, actions: BackupActions) {
                 }
 
                 activity is BackupActivity.Running -> {
-                    if (activity.total > 0) {
-                        LinearProgressIndicator(
-                            progress = { activity.done.toFloat() / activity.total },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text("${activity.done} de ${activity.total} arquivos")
-                    } else {
+                    if (activity.total > 0) RunningProgress(activity)
+                    else {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text("Procurando arquivos novos ou alterados…")
                     }
@@ -151,6 +154,7 @@ private fun StatusCard(state: UiState, actions: BackupActions) {
                     }
                     Text(summary(state.stats), style = MaterialTheme.typography.bodyMedium)
                     if (activity == BackupActivity.WaitingForNetwork) {
+                        if (settings.wifiOnly) MainButton("Usar dados móveis agora", actions.runNowOnAnyNetwork)
                         OutlinedButton(actions.stop, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Cancelar") }
                     } else {
                         MainButton("Fazer backup agora", actions.runNow)
@@ -162,6 +166,29 @@ private fun StatusCard(state: UiState, actions: BackupActions) {
             }
         }
     }
+}
+
+@Composable
+private fun RunningProgress(activity: BackupActivity.Running) {
+    val context = LocalContext.current
+    fun size(bytes: Long) = Formatter.formatShortFileSize(context, bytes)
+    val fraction = if (activity.bytesTotal > 0) activity.bytesDone.toFloat() / activity.bytesTotal
+    else activity.done.toFloat() / activity.total
+    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+    Text("${activity.done} de ${activity.total} arquivos, ${size(activity.bytesDone)} de ${size(activity.bytesTotal)}")
+    if (activity.bytesPerSecond > 0) {
+        val seconds = (activity.bytesTotal - activity.bytesDone) / activity.bytesPerSecond
+        Text(
+            "${size(activity.bytesPerSecond)}/s, ${remaining(seconds)}",
+            style = MaterialTheme.typography.titleMedium
+        )
+    }
+}
+
+private fun remaining(seconds: Long) = when {
+    seconds < 60 -> "falta menos de 1 min"
+    seconds < 3600 -> "faltam cerca de ${seconds / 60} min"
+    else -> "faltam cerca de ${seconds / 3600} h ${seconds % 3600 / 60} min"
 }
 
 @Composable
@@ -201,12 +228,18 @@ private fun MainButton(label: String, onClick: () -> Unit) {
     Button(onClick, Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(label) }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FoldersCard(folders: List<BackupFolder>, actions: BackupActions) {
+private fun FoldersCard(settings: Settings, actions: BackupActions) {
+    val lostAccess = !settings.storageGranted && settings.folders.any { BackupRoots.isFile(it.uri) }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Pastas", style = MaterialTheme.typography.titleMedium)
-            folders.forEachIndexed { index, folder ->
+            if (lostAccess) {
+                Text("O app está sem acesso aos arquivos.", color = MaterialTheme.colorScheme.error)
+                Button(actions.allowStorage) { Text("Liberar acesso") }
+            }
+            settings.folders.forEachIndexed { index, folder ->
                 if (index > 0) HorizontalDivider()
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -216,24 +249,38 @@ private fun FoldersCard(folders: List<BackupFolder>, actions: BackupActions) {
                     TextButton({ actions.removeFolder(folder.uri) }) { Text("Remover") }
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SHORTCUTS.forEach { (label, path) ->
-                    AssistChip(onClick = { actions.pickFolder(path) }, label = { Text(label) })
+                    AssistChip(onClick = { actions.addShortcut(path) }, label = { Text(label) })
                 }
             }
-            OutlinedButton({ actions.pickFolder(null) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text("Escolher outra pasta")
+            OutlinedButton(actions.pickFolder, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Escolher outras pastas")
             }
             Text(
-                "As subpastas entram junto. O Android não libera a pasta Download inteira: escolha uma subpasta dela.",
+                "As subpastas entram junto.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+/** Explica a permissão antes de abrir a tela do Android. */
+@Composable
+fun StorageDialog(onAllow: () -> Unit, onUseSystemPicker: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Liberar as pastas do celular") },
+        text = {
+            Text(
+                "Na próxima tela, ative \"Permitir acesso para gerenciar todos os arquivos\" e volte ao app. " +
+                    "O DriveBackup só envia as pastas que você escolher e não altera nem apaga nada no celular."
+            )
+        },
+        confirmButton = { TextButton(onAllow) { Text("Liberar") } },
+        dismissButton = { TextButton(onUseSystemPicker) { Text("Usar o seletor do Android") } }
+    )
 }
 
 /** O login só funciona depois que o dono do app o cadastra no Google; aqui estão os dados prontos. */
@@ -293,16 +340,15 @@ private fun SendCard(actions: BackupActions) {
 private fun OptionsCard(settings: Settings, actions: BackupActions) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Option("Backup automático", "A cada 6 horas", settings.autoBackup, actions.setAutoBackup)
+            Option("Backup automático", "A cada hora e logo após fotos e vídeos novos", settings.autoBackup, actions.setAutoBackup)
             Option("Só no Wi-Fi", "Não gasta seus dados móveis", settings.wifiOnly, actions.setWifiOnly)
             if (settings.autoBackup && settings.batteryRestricted) {
                 HorizontalDivider()
                 Text(
-                    "A economia de bateria pode interromper backups longos com o app fechado. " +
-                        "Na lista, encontre o DriveBackup e escolha não otimizar.",
-                    style = MaterialTheme.typography.bodySmall
+                    "A economia de bateria do celular pode impedir o backup automático com o app fechado.",
+                    style = MaterialTheme.typography.bodyMedium
                 )
-                TextButton(actions.openBatterySettings) { Text("Abrir ajustes de bateria") }
+                Button(actions.openBatterySettings) { Text("Permitir em segundo plano") }
             }
         }
     }
@@ -336,8 +382,7 @@ private fun FileRow(file: BackupFileEntity) {
         Text(
             text = when (file.status) {
                 BackupStatus.UPLOADED -> "No Drive, $size"
-                BackupStatus.UPLOADING ->
-                    "Enviando ${if (file.sizeBytes > 0) file.bytesUploaded * 100 / file.sizeBytes else 0}% de $size"
+                BackupStatus.UPLOADING -> "Enviando, $size"
                 BackupStatus.FAILED -> file.lastError ?: "Não foi enviado"
                 BackupStatus.PENDING -> "Na fila, $size"
             },
