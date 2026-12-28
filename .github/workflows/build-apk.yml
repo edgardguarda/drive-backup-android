@@ -40,6 +40,9 @@ jobs:
         run: |
           gradle signingReport --no-daemon | grep -A 8 "Variant: debug$" || true
 
+      - name: Run tests
+        run: gradle testDebugUnitTest --no-daemon
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 

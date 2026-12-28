@@ -2,19 +2,22 @@
 
 Projeto Android completo em **Kotlin + Jetpack Compose**, pronto para compilar e gerar o **APK** (no Android Studio ou automaticamente via GitHub Actions) e preparado para as regras da **Google Play Store**.
 
-## O que está incluído
-- **Interface completa em Compose (`MainActivity.kt` + `BackupViewModel.kt`):**
-  - Conectar / autenticar conta Google via `AuthorizationClient` (`drive.file`).
-  - Selecionar e salvar várias pastas do celular via Storage Access Framework (`OpenDocumentTree`).
-  - Status em tempo real (`Flow` do Room): pendentes, enviando, concluídos e erros.
-  - Botões para **Fazer backup agora**, **Retentar erros** e toggle de **Backup automático no Wi-Fi**.
-- **Motor de backup rápido e confiável:**
-  - Varredura incremental (`size + lastModified` antes de calcular hash).
-  - Criação/reuso automático da pasta `DriveBackup` no Google Drive.
-  - Upload resumível em chunks de 4 MB com persistência de `sessionUri` e `bytesUploaded` no Room.
-  - Concorrência controlada (`Semaphore(3)`).
-  - Verificação de integridade `md5Checksum` após cada upload.
-  - `BackupWorker` em **Foreground Service (`dataSync`)** com notificação de progresso e retry exponencial.
+## O que o app faz
+- **Escolha de pastas** pelo seletor do Android, com atalhos para câmera, imagens, documentos e WhatsApp.
+- **Mesma estrutura no Drive:** `DriveBackup/<aparelho>/Armazenamento interno/DCIM/Camera/...`, uma pasta por aparelho.
+- **Só envia o que mudou:** arquivo igual é ignorado (MD5) e arquivo alterado atualiza o que já está no Drive, inclusive após reinstalar o app.
+- **Nada é apagado no Drive:** remover um arquivo do celular não remove o backup.
+- **Upload resumível** em blocos de 8 MB, com 3 envios simultâneos, novas tentativas e renovação do login.
+- **Automático a cada 6 horas**, só no Wi-Fi se preferir, com aviso quando algo precisa de atenção.
+
+Limites do Android: o seletor não libera a raiz do armazenamento, a pasta Download inteira nem `Android/data`. Escolha subpastas.
+
+## Onde está cada parte
+- `data/remote/DriveClient.kt`: API do Drive e upload resumível. `DriveFolders.kt`: estrutura de pastas.
+- `domain/FileScanner.kt`: varredura das pastas. `FileBackup.kt`: decide entre ignorar, atualizar e criar.
+- `worker/`: execução em segundo plano e agendamento. `ui/`: tela em Compose.
+- `app/src/test/`: testes contra um Google Drive simulado (`gradle testDebugUnitTest`).
+
 - **Compilação em nuvem (`.github/workflows/build-apk.yml`):** gera `app-debug.apk` automaticamente ao enviar o código para um repositório no GitHub.
 
 ## Como gerar o APK agora

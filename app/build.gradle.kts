@@ -13,8 +13,8 @@ android {
         applicationId = "com.seuapp.backup"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildFeatures {
@@ -54,9 +54,6 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
-    // SAF DocumentFile
-    implementation("androidx.documentfile:documentfile:1.0.1")
-
     // OkHttp para uploads rápidos e resumíveis
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
@@ -67,4 +64,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
