@@ -38,9 +38,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.FileNotFoundException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
@@ -64,7 +64,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         val unreadable = FileScanner(applicationContext, dao).scan(roots)
         val pending = dao.getPending()
 
-        val transient = AtomicBoolean(false)
+        val transient = AtomicReference<String?>(null)
         val failed = AtomicInteger(0)
         try {
             if (pending.isNotEmpty()) uploadAll(pending, dao, transient, failed)
@@ -77,7 +77,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return retryOrGiveUp(e.message!!)
         }
 
-        if (transient.get()) return retryOrGiveUp("Alguns arquivos não subiram por falha de conexão")
+        transient.get()?.let { return retryOrGiveUp(it) }
         if (unreadable.isNotEmpty()) {
             return stopWith("Não foi possível ler ${unreadable.size} pasta(s). Remova e adicione de novo.")
         }
@@ -90,7 +90,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     private suspend fun uploadAll(
         pending: List<BackupFileEntity>,
         dao: BackupDao,
-        transient: AtomicBoolean,
+        transient: AtomicReference<String?>,
         failed: AtomicInteger
     ) {
         val client = DriveClient(GoogleTokenProvider(applicationContext))
@@ -116,7 +116,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                         } catch (e: DriveQuotaException) {
                             throw e
                         } catch (e: TransientDriveException) {
-                            transient.set(true)
+                            transient.set(e.message)
                             dao.markFailed(file.uriString, e.message!!, keepSession = true)
                         } catch (e: Exception) {
                             failed.incrementAndGet()
@@ -150,7 +150,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     private fun retryOrGiveUp(problem: String): Result {
         if (runAttemptCount < MAX_ATTEMPTS) {
-            prefs.recordRun("$problem. Vou tentar de novo automaticamente.")
+            prefs.recordRun("${problem.trimEnd('.')}. Vou tentar de novo automaticamente.")
             return Result.retry()
         }
         return stopWith(problem)

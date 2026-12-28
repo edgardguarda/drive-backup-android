@@ -44,7 +44,8 @@ data class UiState(
     val stats: BackupStats = BackupStats(),
     val activity: BackupActivity = BackupActivity.Idle,
     val recent: List<BackupFileEntity> = emptyList(),
-    val message: String? = null
+    val message: String? = null,
+    val setupSha1: String? = null
 )
 
 class BackupViewModel(app: Application) : AndroidViewModel(app) {
@@ -53,10 +54,11 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = BackupDatabase.getInstance(app).backupDao()
     private val settings = MutableStateFlow(readSettings())
     private val message = MutableStateFlow<String?>(null)
+    private val setupSha1 = MutableStateFlow<String?>(null)
 
     val state: StateFlow<UiState> = combine(
         settings, dao.observeStats(), BackupScheduler.observe(app), dao.observeRecentFiles(), message, ::UiState
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState(settings.value))
+    ).combine(setupSha1) { ui, sha1 -> ui.copy(setupSha1 = sha1) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState(settings.value))
 
     init {
         // O resultado do último backup fica nas preferências; relê quando o trabalho muda de estado
@@ -80,24 +82,40 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        null.also { message.value = DriveAuthManager.describe(e) }
+        null.also { onFailed(e) }
     }
 
     fun onAuthorizationResult(data: Intent?) {
         if (data == null) {
-            message.value = "Autorização cancelada."
+            // O Google também "cancela" quando não reconhece o app, então mostra a ajuda junto
+            prefs.recordRun("O login não foi concluído.")
+            refresh()
+            setupSha1.value = installedSha1(context)
             return
         }
         try {
             Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
             onConnected()
         } catch (e: Exception) {
-            message.value = DriveAuthManager.describe(e)
+            onFailed(e)
         }
     }
 
+    /** Fica no cartão principal até conectar: um aviso passageiro é fácil de perder. */
+    private fun onFailed(e: Exception) {
+        prefs.recordRun(DriveAuthManager.describe(e))
+        refresh()
+        if (DriveAuthManager.isMissingSetup(e)) setupSha1.value = installedSha1(context)
+    }
+
+    fun showMessage(text: String) {
+        message.value = text
+    }
+
     private fun onConnected() {
+        setupSha1.value = null
         prefs.driveConnected = true
+        prefs.recordConnected()
         message.value = "Google Drive conectado."
         refresh()
     }

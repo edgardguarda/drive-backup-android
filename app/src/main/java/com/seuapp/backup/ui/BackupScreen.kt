@@ -62,6 +62,8 @@ class BackupActions(
     val setWifiOnly: (Boolean) -> Unit = {},
     val openBatterySettings: () -> Unit = {},
     val openDrive: () -> Unit = {},
+    val sendFiles: () -> Unit = {},
+    val openCloudConsole: () -> Unit = {},
     val messageShown: () -> Unit = {}
 )
 
@@ -81,8 +83,10 @@ fun BackupScreen(state: UiState, actions: BackupActions) {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item { StatusCard(state, actions) }
+            state.setupSha1?.let { item { SetupCard(it, actions) } }
             item { FoldersCard(state.settings.folders, actions) }
             item { OptionsCard(state.settings, actions) }
+            item { SendCard(actions) }
             if (state.recent.isNotEmpty()) {
                 item {
                     Text(
@@ -164,10 +168,11 @@ private fun StatusCard(state: UiState, actions: BackupActions) {
 private fun headline(state: UiState): String {
     val settings = state.settings
     return when {
-        !settings.connected && settings.problem != null -> "Reconecte o Google Drive"
+        !settings.connected && settings.problem != null -> "Falta conectar o Google Drive"
         !settings.connected -> "Guarde seus arquivos no Google Drive"
         state.activity is BackupActivity.Running -> "Fazendo backup"
         settings.folders.isEmpty() -> "Escolha o que guardar"
+        state.activity == BackupActivity.Retrying -> "Tentando de novo em instantes"
         state.activity == BackupActivity.WaitingForNetwork ->
             if (settings.wifiOnly) "Esperando Wi-Fi" else "Esperando internet"
         settings.problem != null -> "O backup precisa de atenção"
@@ -227,6 +232,59 @@ private fun FoldersCard(folders: List<BackupFolder>, actions: BackupActions) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+/** O login só funciona depois que o dono do app o cadastra no Google; aqui estão os dados prontos. */
+@Composable
+private fun SetupCard(sha1: String, actions: BackupActions) {
+    val context = LocalContext.current
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Libere o app no Google", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Se o login não abriu ou fechou sozinho, falta cadastrar o app no Google Cloud:\n" +
+                    "1. Ative a Google Drive API.\n" +
+                    "2. Na tela de permissão OAuth, inclua seu e-mail como usuário de teste.\n" +
+                    "3. Crie um ID do cliente OAuth do tipo Android com os dados abaixo.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            CopyRow("Pacote", context.packageName)
+            CopyRow("SHA-1", sha1)
+            OutlinedButton(actions.openCloudConsole, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Abrir o Google Cloud")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyRow(label: String, value: String) {
+    val context = LocalContext.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(value, style = MaterialTheme.typography.bodySmall)
+        }
+        TextButton({ copyText(context, value) }) { Text("Copiar") }
+    }
+}
+
+@Composable
+private fun SendCard(actions: BackupActions) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Enviar arquivos avulsos", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Escolha os arquivos e o app do Google Drive faz o envio. Não precisa conectar, " +
+                    "mas também não é automático nem evita repetidos.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(actions.sendFiles, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Escolher arquivos")
+            }
         }
     }
 }

@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
 sealed interface BackupActivity {
     data object Idle : BackupActivity
     data object WaitingForNetwork : BackupActivity
+    /** Falhou por algo passageiro e tenta de novo sozinho em instantes. */
+    data object Retrying : BackupActivity
     data class Running(val done: Int, val total: Int, val fileName: String?) : BackupActivity
 }
 
@@ -86,6 +88,7 @@ object BackupScheduler {
                     total = active.progress.getInt(BackupWorker.KEY_TOTAL, 0),
                     fileName = active.progress.getString(BackupWorker.KEY_FILE)
                 )
+                manual.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 } -> BackupActivity.Retrying
                 manual.any { it.state == WorkInfo.State.ENQUEUED } -> BackupActivity.WaitingForNetwork
                 else -> BackupActivity.Idle
             }

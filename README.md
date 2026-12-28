@@ -18,7 +18,7 @@ Limites do Android: o seletor não libera a raiz do armazenamento, a pasta Downl
 - `worker/`: execução em segundo plano e agendamento. `ui/`: tela em Compose.
 - `app/src/test/`: testes contra um Google Drive simulado (`gradle testDebugUnitTest`).
 
-- **Compilação em nuvem (`.github/workflows/build-apk.yml`):** gera `app-debug.apk` automaticamente ao enviar o código para um repositório no GitHub.
+- **Compilação em nuvem (`.github/workflows/build-apk.yml`):** gera `app-release.apk` automaticamente ao enviar o código para um repositório no GitHub.
 
 ## Como gerar o APK agora
 
@@ -30,7 +30,7 @@ Limites do Android: o seletor não libera a raiz do armazenamento, a pasta Downl
 ### Opção 2 — Sem Android Studio (GitHub Actions)
 1. Crie um repositório no GitHub e suba o conteúdo desta pasta.
 2. Abra a aba **Actions** → o workflow **Build Android APK** vai rodar automaticamente.
-3. No final da execução, baixe o artefato **`app-debug-apk`** e instale no celular.
+3. No final da execução, baixe o artefato **`DriveBackup-apk`** e instale no celular.
 
 ### Assinatura fixa no GitHub Actions
 Crie o secret `DEBUG_KEYSTORE_BASE64` (**Settings → Secrets and variables → Actions**) com o `debug.keystore` em base64. Sem ele, cada build sai com uma SHA-1 diferente e o login do Google deixa de funcionar. Nunca envie o keystore para o repositório.

@@ -13,11 +13,28 @@ android {
         applicationId = "com.seuapp.backup"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
+    }
+
+    // A versão final usa a mesma chave da de depuração, para o login do Google valer nas duas.
+    // Para publicar na Play Store, crie uma chave própria.
+    signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 

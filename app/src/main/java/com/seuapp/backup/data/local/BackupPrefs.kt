@@ -41,6 +41,8 @@ class BackupPrefs(context: Context) {
         }.apply()
     }
 
+    fun recordConnected() = prefs.edit().remove("last_run_problem").apply()
+
     private companion object {
         const val KEY_FOLDER_URIS = "folder_uris"
     }

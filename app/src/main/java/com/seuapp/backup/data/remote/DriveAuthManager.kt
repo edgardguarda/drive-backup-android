@@ -24,9 +24,14 @@ object DriveAuthManager {
         return Identity.getAuthorizationClient(context).authorize(request).await()
     }
 
+    /** O Google não encontrou este app (pacote + SHA-1) em nenhum projeto do Cloud Console. */
+    fun isMissingSetup(error: Throwable) =
+        (error as? ApiException)?.statusCode == CommonStatusCodes.DEVELOPER_ERROR
+
     fun describe(error: Throwable): String = when ((error as? ApiException)?.statusCode) {
         CommonStatusCodes.DEVELOPER_ERROR ->
             "O Google não reconheceu o app. Confira o pacote e a SHA-1 no Google Cloud Console."
+        CommonStatusCodes.API_NOT_CONNECTED -> "Este celular precisa do Google Play Services atualizado."
         CommonStatusCodes.NETWORK_ERROR -> "Sem internet. Tente de novo quando houver conexão."
         CommonStatusCodes.CANCELED -> "Autorização cancelada."
         else -> "Não foi possível conectar: ${error.message ?: error.javaClass.simpleName}"
@@ -49,11 +54,19 @@ class GoogleTokenProvider(private val context: Context) : TokenProvider {
         }
     }
 
+    private companion object {
+        val NEEDS_USER = setOf(
+            CommonStatusCodes.DEVELOPER_ERROR,
+            CommonStatusCodes.SIGN_IN_REQUIRED,
+            CommonStatusCodes.API_NOT_CONNECTED
+        )
+    }
+
     private suspend fun fetch(): String {
         val result = try {
             DriveAuthManager.authorize(context)
         } catch (e: ApiException) {
-            if (e.statusCode == CommonStatusCodes.DEVELOPER_ERROR || e.statusCode == CommonStatusCodes.SIGN_IN_REQUIRED) {
+            if (e.statusCode in NEEDS_USER) {
                 throw DriveAuthException(DriveAuthManager.describe(e))
             }
             throw TransientDriveException(DriveAuthManager.describe(e), e)
