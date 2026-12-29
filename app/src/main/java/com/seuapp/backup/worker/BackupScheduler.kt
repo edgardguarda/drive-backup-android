@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit
 
 sealed interface BackupActivity {
     data object Idle : BackupActivity
-    data object WaitingForNetwork : BackupActivity
+    /** Na fila até o celular cumprir as condições; [automatic] também pode depender do carregador. */
+    data class Waiting(val automatic: Boolean) : BackupActivity
     /** Falhou por algo passageiro e tenta de novo sozinho em instantes. */
     data object Retrying : BackupActivity
     data class Running(
@@ -49,8 +50,9 @@ object BackupScheduler {
     private const val MEDIA_TRIGGER = "gdrive_media_trigger"
     private const val INTERVAL_HOURS = 1L
 
-    private fun network(wifiOnly: Boolean) = Constraints.Builder()
+    private fun conditions(wifiOnly: Boolean, chargingOnly: Boolean = false) = Constraints.Builder()
         .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+        .setRequiresCharging(chargingOnly)
         .build()
 
     /** Aplica as preferências atuais ao backup automático. */
@@ -69,7 +71,7 @@ object BackupScheduler {
         val prefs = BackupPrefs(context)
         if (!prefs.autoBackup || !prefs.driveConnected || prefs.getFolderUris().isEmpty()) return
         WorkManager.getInstance(context)
-            .enqueueUniqueWork(AUTO_NOW, ExistingWorkPolicy.KEEP, oneTime(prefs.wifiOnly))
+            .enqueueUniqueWork(AUTO_NOW, ExistingWorkPolicy.KEEP, oneTime(prefs.wifiOnly, prefs.chargingOnly))
     }
 
     /** Ao abrir o app, recupera o atraso se o celular impediu o horário normal. */
@@ -94,15 +96,15 @@ object BackupScheduler {
         }
     }
 
-    private fun oneTime(wifiOnly: Boolean): OneTimeWorkRequest = OneTimeWorkRequestBuilder<BackupWorker>()
-        .setConstraints(network(wifiOnly))
+    private fun oneTime(wifiOnly: Boolean, chargingOnly: Boolean = false): OneTimeWorkRequest = OneTimeWorkRequestBuilder<BackupWorker>()
+        .setConstraints(conditions(wifiOnly, chargingOnly))
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
         .build()
 
     private fun periodic(context: Context, delayHours: Long = 0): PeriodicWorkRequest =
         PeriodicWorkRequestBuilder<BackupWorker>(INTERVAL_HOURS, TimeUnit.HOURS)
             .setInitialDelay(delayHours, TimeUnit.HOURS)
-            .setConstraints(network(BackupPrefs(context).wifiOnly))
+            .setConstraints(BackupPrefs(context).let { conditions(it.wifiOnly, it.chargingOnly) })
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .build()
 
@@ -142,7 +144,8 @@ object BackupScheduler {
                     )
                 }
                 oneTime.any { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 } -> BackupActivity.Retrying
-                oneTime.any { it.state == WorkInfo.State.ENQUEUED } -> BackupActivity.WaitingForNetwork
+                manual.any { it.state == WorkInfo.State.ENQUEUED } -> BackupActivity.Waiting(automatic = false)
+                auto.any { it.state == WorkInfo.State.ENQUEUED } -> BackupActivity.Waiting(automatic = true)
                 else -> BackupActivity.Idle
             }
         }

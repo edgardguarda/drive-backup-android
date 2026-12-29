@@ -4,6 +4,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
+/** O app já se chamou DriveBackup: quem tem essa pasta continua nela, sem reenviar nada. */
+val ROOT_NAMES = listOf("GGdrive", "DriveBackup")
+
+suspend fun DriveClient.findBackupRoot(names: List<String> = ROOT_NAMES): String? =
+    names.firstNotNullOfOrNull { findRootFolder(it) }
+
 class DriveFolder(val id: String, children: List<RemoteFile>) {
     val files = ConcurrentHashMap<String, RemoteFile>()
 
@@ -17,7 +23,7 @@ class DriveFolder(val id: String, children: List<RemoteFile>) {
  * de cada uma são listados quando preciso, então o app sabe o que já está lá mesmo depois de reinstalado.
  * Pastas diferentes são preparadas ao mesmo tempo: só espera quem precisa da mesma.
  */
-class DriveFolders(private val client: DriveClient, private val rootName: String = "DriveBackup") {
+class DriveFolders(private val client: DriveClient, private val rootNames: List<String> = ROOT_NAMES) {
     private class Slot<T : Any> {
         private val mutex = Mutex()
         @Volatile private var value: T? = null
@@ -40,10 +46,10 @@ class DriveFolders(private val client: DriveClient, private val rootName: String
     }
 
     private suspend fun folderId(path: List<String>): FolderId = ids.getOrPut(path) { Slot() }.get {
-        val name = path.lastOrNull() ?: rootName
+        val name = path.lastOrNull() ?: rootNames.first()
         val parent = if (path.isEmpty()) null else folderId(path.dropLast(1))
         val existing = when {
-            parent == null -> client.findRootFolder(rootName)
+            parent == null -> client.findBackupRoot(rootNames)
             parent.isNew -> null
             else -> existingFolders()[parent.id]?.get(name)
         }

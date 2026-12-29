@@ -33,6 +33,7 @@ import com.seuapp.backup.data.remote.GoogleTokenProvider
 import com.seuapp.backup.data.remote.NoRoomException
 import com.seuapp.backup.data.remote.TransientDriveException
 import com.seuapp.backup.data.remote.UploadSource
+import com.seuapp.backup.data.remote.syncAccount
 import com.seuapp.backup.domain.BackupPaths
 import com.seuapp.backup.domain.BackupRoots
 import com.seuapp.backup.domain.FileBackup
@@ -75,7 +76,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     @Suppress("DEPRECATION")
     private fun keepWifiFast(): WifiManager.WifiLock? = runCatching {
         applicationContext.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DriveBackup:envio")
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "GGdrive:envio")
             .apply { setReferenceCounted(false); acquire() }
     }.getOrNull()
 
@@ -89,7 +90,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
         val dao = BackupDatabase.getInstance(applicationContext).backupDao()
         dao.resetInterruptedUploads()
-        val unreadable = FileScanner(applicationContext, dao).scan(roots)
+        val unreadable = FileScanner(applicationContext, dao, prefs.kinds).scan(roots)
         val outcome = try {
             uploadPending(dao)
         } catch (e: DriveAuthException) {
@@ -104,7 +105,7 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         outcome.transient?.let { return retryOrGiveUp(it) }
         if (outcome.withoutRoom > 0) {
             return stopWith(
-                "${outcome.withoutRoom} arquivo(s) (${size(outcome.bytesWithoutRoom)}) não cabem no Google Drive. " +
+                "Não coube no Google Drive: ${files(outcome.withoutRoom)}, ${size(outcome.bytesWithoutRoom)}. " +
                     "Libere espaço ou escolha menos pastas."
             )
         }
@@ -112,11 +113,11 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             val lostAccess = unreadable.any { BackupRoots.isFile(it) } && !StorageAccess.granted(applicationContext)
             return stopWith(
                 if (lostAccess) "Libere o acesso aos arquivos para o backup continuar."
-                else "Não foi possível ler: ${unreadable.joinToString { BackupRoots.label(it) }}. Remova e adicione de novo."
+                else "Não foi possível ler: ${unreadable.joinToString { BackupRoots.label(it) }}. Remova e adicione de novo em Pastas."
             )
         }
         val failures = outcome.failed
-        prefs.recordRun(if (failures > 0) "$failures arquivo(s) não puderam ser enviados" else null)
+        prefs.recordRun(if (failures > 0) "Não foi possível enviar ${files(failures)}. Veja o motivo em Arquivos." else null)
         notifications.cancel(ALERT_ID)
         return Result.success()
     }
@@ -126,14 +127,24 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     /** Repete a fila enquanto houver avanço, em vez de recomeçar o trabalho por causa de poucas falhas de rede. */
     private suspend fun uploadPending(dao: BackupDao): Outcome {
         val client = DriveClient(GoogleTokenProvider(applicationContext))
+        if (dao.getPending().isEmpty()) return Outcome(null, 0, 0, 0)
         val backup = FileBackup(client, DriveFolders(client))
         while (true) {
+            val room = Room(syncAccount(applicationContext, client).free)
             val pending = dao.getPending()
-            if (pending.isEmpty()) return Outcome(null, 0, 0, 0)
-            val room = Room(client.freeSpace())
             val progress = Progress(pending.size, pending.sumOf { it.sizeBytes }, room.free)
             val outcome = uploadAll(pending, backup, dao, progress, room)
-            if (outcome.transient == null || progress.uploaded.get() == 0) return outcome
+            if (outcome.transient == null || progress.uploaded.get() == 0) {
+                // Mostra na tela o espaço depois do envio; se falhar, fica o valor anterior
+                if (progress.uploaded.get() > 0) try {
+                    syncAccount(applicationContext, client)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // sem importância: o envio já terminou
+                }
+                return outcome
+            }
             delay(15_000)
         }
     }
@@ -327,6 +338,8 @@ class BackupWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         )
         if (inForeground) notifications.notify(PROGRESS_ID, progressNotification(size(progress.bytesPerSecond) + "/s", progress))
     }
+
+    private fun files(count: Int) = if (count == 1) "1 arquivo" else "$count arquivos"
 
     private fun size(bytes: Long) = Formatter.formatShortFileSize(applicationContext, bytes)
 

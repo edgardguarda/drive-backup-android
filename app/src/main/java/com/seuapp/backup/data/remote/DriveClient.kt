@@ -1,14 +1,19 @@
 package com.seuapp.backup.data.remote
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -23,6 +28,8 @@ import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
@@ -36,7 +43,15 @@ interface TokenProvider {
     suspend fun invalidate(token: String)
 }
 
-data class RemoteFile(val id: String, val name: String, val md5: String?, val isFolder: Boolean = false, val parentId: String? = null)
+data class RemoteFile(
+    val id: String,
+    val name: String,
+    val md5: String?,
+    val isFolder: Boolean = false,
+    val parentId: String? = null,
+    val size: Long = 0,
+    val modifiedAt: Long = 0
+)
 
 class UploadSource(
     val name: String,
@@ -78,13 +93,58 @@ class DriveClient(
     /** Todas as pastas criadas pelo app, em poucas consultas. */
     suspend fun listFolders(): List<RemoteFile> = list("mimeType = '$FOLDER_MIME' and trashed = false")
 
-    /** Espaço livre na conta, em bytes, ou null se for ilimitado. */
-    suspend fun freeSpace(): Long? {
+    /** Conta conectada e o espaço dela. */
+    suspend fun account(): DriveAccount {
         val url = "$baseUrl/drive/v3/about".toHttpUrl().newBuilder()
-            .addQueryParameter("fields", "storageQuota(limit,usage)").build()
-        val quota = authorized({ Request.Builder().url(url).get() }) { json(it) }.optJSONObject("storageQuota")
-        val limit = quota?.optString("limit")?.toLongOrNull() ?: return null
-        return (limit - (quota.optString("usage").toLongOrNull() ?: 0L)).coerceAtLeast(0)
+            .addQueryParameter("fields", "user(emailAddress),storageQuota(limit,usage)").build()
+        val about = authorized({ Request.Builder().url(url).get() }) { json(it) }
+        val quota = about.optJSONObject("storageQuota")
+        return DriveAccount(
+            email = about.optJSONObject("user")?.optString("emailAddress").orEmpty(),
+            used = quota?.optString("usage")?.toLongOrNull() ?: 0L,
+            limit = quota?.optString("limit")?.toLongOrNull()
+        )
+    }
+
+    /** Baixa para [target], continuando do ponto em que uma tentativa anterior parou. */
+    suspend fun download(id: String, target: File, onBytes: (Long) -> Unit) {
+        val url = "$baseUrl/drive/v3/files".toHttpUrl().newBuilder().addPathSegment(id)
+            .addQueryParameter("alt", "media").build()
+        val job = currentCoroutineContext()[Job]
+        var counted = 0L
+        authorized({
+            val have = target.length()
+            Request.Builder().url(url).get().apply { if (have > 0) header("Range", "bytes=$have-") }
+        }, accept = setOf(416)) { response ->
+            if (response.code == 416) return@authorized // já estava completo
+            val resuming = response.code == 206
+            val start = if (resuming) target.length() else 0L
+            if (start > counted) { onBytes(start - counted); counted = start }
+            response.body!!.byteStream().use { input ->
+                FileOutputStream(target, resuming).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var position = start
+                    while (true) {
+                        job?.ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        position += read
+                        // Numa nova tentativa, não conta duas vezes o mesmo trecho
+                        if (position > counted) { onBytes(position - counted); counted = position }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Retira no Google o acesso que a pessoa deu ao app. */
+    suspend fun revokeAccess(revokeUrl: String = "https://oauth2.googleapis.com/revoke") {
+        val body = FormBody.Builder().add("token", tokens.token()).build()
+        execute(Request.Builder().url(revokeUrl).post(body).build()) { response ->
+            // 400: o token já não valia
+            if (!response.isSuccessful && response.code != 400) throw errorFor(response)
+        }
     }
 
     suspend fun createFolder(name: String, parentId: String?): String {
@@ -100,7 +160,7 @@ class DriveClient(
         do {
             val url = "$baseUrl/drive/v3/files".toHttpUrl().newBuilder()
                 .addQueryParameter("q", query)
-                .addQueryParameter("fields", "nextPageToken,files(id,name,md5Checksum,mimeType,parents)")
+                .addQueryParameter("fields", "nextPageToken,files(id,name,md5Checksum,mimeType,parents,size,modifiedTime)")
                 .addQueryParameter("orderBy", "createdTime")
                 .addQueryParameter("pageSize", "1000")
                 .apply { pageToken?.let { addQueryParameter("pageToken", it) } }
@@ -180,6 +240,7 @@ class DriveClient(
     ): Uploaded {
         var offset = 0L
         var session = resumeSession
+        if (session != null && !isDriveAddress(session)) session = null
         if (session != null) {
             when (val state = queryStatus(session, source.size)) {
                 is UploadState.Done -> return Uploaded(state.file, null)
@@ -280,8 +341,18 @@ class DriveClient(
                 uploadRequest("resumable", existingId, metadata(source, parentId, existingId).toBody())
                     .header("X-Upload-Content-Type", mediaType(source.mimeType).toString())
                     .header("X-Upload-Content-Length", source.size.toString())
-            }, retry = false) { it.header("Location") ?: throw TransientDriveException("O Drive não abriu a sessão de envio") }
+            }, retry = false) {
+                it.header("Location")?.takeIf(::isDriveAddress)
+                    ?: throw TransientDriveException("O Drive não abriu a sessão de envio")
+            }
         }
+
+    /** O endereço da sessão dá acesso ao envio: só aceita os do próprio Google, por conexão segura. */
+    private fun isDriveAddress(address: String): Boolean {
+        val url = address.toHttpUrlOrNull() ?: return false
+        val base = baseUrl.toHttpUrl()
+        return url.scheme == base.scheme && (url.host == base.host || url.host.endsWith(".googleapis.com"))
+    }
 
     private suspend fun queryStatus(session: String, size: Long): UploadState = retrying {
         uploadState(
@@ -308,14 +379,14 @@ class DriveClient(
 
     // ---------- HTTP ----------
 
-    private suspend fun <T> authorized(build: () -> Request.Builder, retry: Boolean = true, parse: (Response) -> T): T {
+    private suspend fun <T> authorized(build: () -> Request.Builder, retry: Boolean = true, accept: Set<Int> = emptySet(), parse: (Response) -> T): T {
         var renewed = false
         while (true) {
             val token = tokens.token()
             val attempt = suspend {
                 execute(build().header("Authorization", "Bearer $token").build()) { response ->
                     when {
-                        response.isSuccessful -> Result.success(parse(response))
+                        response.isSuccessful || response.code in accept -> Result.success(parse(response))
                         response.code == 401 -> null
                         else -> throw errorFor(response)
                     }
@@ -390,7 +461,9 @@ class DriveClient(
         name = optString("name"),
         md5 = optString("md5Checksum").ifEmpty { null },
         isFolder = optString("mimeType") == FOLDER_MIME,
-        parentId = optJSONArray("parents")?.optString(0)
+        parentId = optJSONArray("parents")?.optString(0),
+        size = optString("size").toLongOrNull() ?: 0L,
+        modifiedAt = runCatching { Instant.parse(optString("modifiedTime")).toEpochMilli() }.getOrDefault(0L)
     )
 
     companion object {

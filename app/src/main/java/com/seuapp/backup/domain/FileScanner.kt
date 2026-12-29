@@ -15,7 +15,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Compara as pastas escolhidas com o último backup e coloca na fila só o que é novo ou mudou. */
-class FileScanner(private val context: Context, private val dao: BackupDao) {
+class FileScanner(
+    private val context: Context,
+    private val dao: BackupDao,
+    private val kinds: Set<FileKind> = FileKind.entries.toSet()
+) {
 
     /** Devolve as pastas que não puderam ser lidas. */
     suspend fun scan(rootUris: List<Uri>): List<Uri> = withContext(Dispatchers.IO) {
@@ -58,6 +62,7 @@ class FileScanner(private val context: Context, private val dao: BackupDao) {
                     if (!BackupPaths.shouldSkipFolder(segments)) queue.addLast(child.id to segments)
                     continue
                 }
+                if (FileKind.of(child.name, child.mimeType) !in kinds) continue
                 seen += child.uri
                 val relativePath = (path + child.name).joinToString("/")
                 val old = known[child.uri]

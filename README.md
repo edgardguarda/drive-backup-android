@@ -1,49 +1,58 @@
-# DriveBackup — App Android Completo (Google Drive + Play Store Ready)
+<img src="design/logotipo.png" alt="GGdrive" width="320">
 
-Projeto Android completo em **Kotlin + Jetpack Compose**, pronto para compilar e gerar o **APK** (no Android Studio ou automaticamente via GitHub Actions) e preparado para as regras da **Google Play Store**.
+App Android que guarda os arquivos do celular no seu próprio Google Drive e traz de volta quando você precisa. Feito em Kotlin com Jetpack Compose.
+
+O GGdrive é um projeto independente e não é um produto do Google.
 
 ## O que o app faz
-- **Escolha de pastas dentro do app:** Câmera, Downloads, WhatsApp, o celular inteiro ou qualquer pasta, inclusive no cartão SD.
-- **Mesma estrutura no Drive:** `DriveBackup/<aparelho>/Armazenamento interno/DCIM/Camera/...`, uma pasta por aparelho.
-- **Só envia o que mudou:** arquivo igual é ignorado (MD5) e arquivo alterado atualiza o que já está no Drive, inclusive após reinstalar o app.
-- **Nada é apagado no Drive:** remover um arquivo do celular não remove o backup.
-- **Envio rápido:** duas filas ao mesmo tempo, 10 arquivos pequenos e 4 grandes. Fotos, vídeos e documentos recentes vão primeiro. O ritmo se ajusta ao limite do Drive.
-- **Espaço:** avisa quando não cabe tudo e deixa 1 GB livre, porque o espaço é dividido com o Gmail.
-- **Automático:** verifica a cada hora, logo após fotos ou vídeos novos e ao abrir o app.
+- **Backup:** Câmera, WhatsApp, Documentos, Downloads, qualquer pasta, cartão SD ou o celular inteiro. Dá para escolher os tipos de arquivo.
+- **Restauração:** traz arquivos ou pastas do Drive para `Download/GGdrive`, conferindo o conteúdo e sem substituir nada.
+- **Mesma estrutura no Drive:** `GGdrive/<aparelho>/Armazenamento interno/DCIM/Camera/...`. Quem usava a versão antiga continua na pasta `DriveBackup`.
+- **Só envia o que mudou:** arquivo igual é reconhecido pelo MD5, inclusive após reinstalar o app. Nada é apagado no Drive.
+- **Automático:** a cada hora, logo após fotos ou vídeos novos e ao abrir o app. Pode exigir Wi-Fi e carregador.
+- **Rápido:** 10 arquivos pequenos e 4 grandes ao mesmo tempo, com retomada e ritmo ajustado ao limite do Drive.
+- **Espaço:** mostra o que há livre, avisa quando não cabe tudo e deixa 1 GB para o Gmail.
 
-O app usa a permissão "Acesso a todos os arquivos". Sem ela, dá para usar o seletor do Android, com mais limites. Pastas ocultas, `Android/data` e `Android/obb` ficam de fora.
+Pastas ocultas, `Android/data` e `Android/obb` ficam de fora.
+
+## Segurança
+- Acesso `drive.file`: o app só vê os arquivos que ele mesmo criou.
+- Só conexões criptografadas, com os certificados do sistema. O envio só aceita endereços do Google.
+- O token do Google fica só na memória. Desconectar retira o acesso na Conta Google.
+- Os dados do app não entram no backup do Android nem na troca de aparelho.
+- Bloqueio opcional com a senha ou digital do celular, que também esconde o app em capturas e nos recentes.
+- Nomes vindos do Drive são limpos antes de gravar, para nada sair da pasta de destino.
 
 ## Onde está cada parte
-- `data/remote/DriveClient.kt`: API do Drive e upload resumível. `DriveFolders.kt`: estrutura de pastas.
-- `domain/FileScanner.kt`: varredura das pastas. `FileBackup.kt`: decide entre ignorar, atualizar e criar.
-- `worker/`: execução em segundo plano e agendamento. `ui/`: tela em Compose.
-- `app/src/test/`: testes contra um Google Drive simulado (`gradle testDebugUnitTest`).
+Em `app/src/main/java/com/seuapp/backup`:
 
-- **Compilação em nuvem (`.github/workflows/build-apk.yml`):** gera `app-release.apk` automaticamente ao enviar o código para um repositório no GitHub.
+| Pasta | O que tem |
+|---|---|
+| `ui/` | Telas em Compose, tema e logotipo |
+| `worker/` | Backup e restauração em segundo plano, agendamento |
+| `domain/` | Varredura, ordem de envio, tipos, caminhos e restauração |
+| `data/remote/` | API do Google Drive, login, ritmo de envio |
+| `data/local/` | Banco Room e preferências |
 
-## Como gerar o APK agora
+`design/` tem o logotipo em SVG e PNG. `app/src/test/` tem os testes contra um Google Drive simulado.
 
-### Opção 1 — Android Studio (mais rápido se você já tem instalado)
-1. Extraia o ZIP e abra a pasta no **Android Studio** (Ladybug ou mais recente).
-2. Aguarde o sync do Gradle.
-3. Conecte seu celular Android (com Depuração USB ativa) e clique em **Run**, ou vá em **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+## Gerar o APK
+Precisa de Java 17, Gradle 8.10 ou mais novo e Android SDK 35.
 
-### Opção 2 — Sem Android Studio (GitHub Actions)
-1. Crie um repositório no GitHub e suba o conteúdo desta pasta.
-2. Abra a aba **Actions** → o workflow **Build Android APK** vai rodar automaticamente.
-3. No final da execução, baixe o artefato **`DriveBackup-apk`** e instale no celular.
+    gradle testDebugUnitTest assembleRelease
 
-### Assinatura fixa no GitHub Actions
-Crie o secret `DEBUG_KEYSTORE_BASE64` (**Settings → Secrets and variables → Actions**) com o `debug.keystore` em base64. Sem ele, cada build sai com uma SHA-1 diferente e o login do Google deixa de funcionar. Nunca envie o keystore para o repositório.
+O APK sai em `app/build/outputs/apk/release/`. A cada envio para a `main`, o GitHub Actions também gera um, no artefato `GGdrive-apk`.
 
-## Passo obrigatório para o login do Google Drive funcionar
-Mesmo com o APK instalado, o Google só libera o token OAuth se você registrar a assinatura do app:
-1. No [Google Cloud Console](https://console.cloud.google.com/), crie um projeto e ative a **Google Drive API**.
-2. Em **Tela de permissão OAuth**, adicione o escopo `https://www.googleapis.com/auth/drive.file` e coloque seu e-mail em **Usuários de teste**.
-3. Crie uma credencial **ID do cliente OAuth → Android**:
-   - **Nome do pacote:** `com.seuapp.backup`
-   - **Impressão digital SHA-1:** rode `./gradlew signingReport` (ou pegue a SHA-1 da chave debug/upload do Play Console).
-4. Para publicar na Play Store, adicione também a SHA-1 de **Play App Signing**, a URL pública da **Política de Privacidade**, o formulário **Segurança dos dados** e a justificativa do Foreground Service **`dataSync`**.
+### Assinatura
+O login do Google confere a assinatura do app. Crie o secret `DEBUG_KEYSTORE_BASE64` (Settings > Secrets and variables > Actions) com o `debug.keystore` em base64. Sem ele, cada build sai com outra SHA-1 e o login falha. Nunca envie a chave para o repositório.
 
-## Privacidade
-Veja a [Política de Privacidade](PRIVACY.md).
+## Login do Google
+1. No [Google Cloud Console](https://console.cloud.google.com/), crie um projeto e ative a Google Drive API.
+2. Configure a tela de permissão OAuth.
+3. Crie um cliente OAuth do tipo Android com o pacote `com.seuapp.backup` e a SHA-1 da sua chave (`gradle signingReport`).
+
+## Antes da Play Store
+Ainda falta: chave de assinatura própria, `targetSdk 35`, justificativa para "Acesso a todos os arquivos" e para o serviço `dataSync`, e o formulário de segurança dos dados.
+
+## Licenças e privacidade
+A fonte Lexend usa a [SIL Open Font License](licenses/Lexend-OFL.txt). Veja a [Política de Privacidade](PRIVACY.md).

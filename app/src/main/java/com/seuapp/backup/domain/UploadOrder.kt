@@ -6,19 +6,14 @@ import java.util.concurrent.ConcurrentLinkedQueue
 /** Fotos, vídeos e documentos antes do resto, sempre dos mais novos para os mais antigos. */
 object UploadOrder {
     private val MEDIA_FOLDERS = setOf("DCIM", "Pictures", "Movies")
-    private val DOCUMENTS = setOf(
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "txt", "csv", "rtf", "epub", "zip", "rar", "7z"
-    )
 
     fun rank(relativePath: String, mimeType: String): Int {
-        val folders = relativePath.split('/')
-        val media = mimeType.startsWith("image/") || mimeType.startsWith("video/")
-        val extension = relativePath.substringAfterLast('.', "").lowercase()
-        return when {
-            media && folders.getOrNull(1) in MEDIA_FOLDERS -> 0
-            extension in DOCUMENTS && extension != "txt" || folders.getOrNull(1) == "Documents" -> 1
-            media || mimeType.startsWith("audio/") || extension in DOCUMENTS -> 2
-            else -> 3
+        val folder = relativePath.split('/').getOrNull(1)
+        return when (FileKind.of(relativePath, mimeType)) {
+            FileKind.PHOTO, FileKind.VIDEO -> if (folder in MEDIA_FOLDERS) 0 else 2
+            FileKind.DOCUMENT -> 1
+            FileKind.AUDIO -> 2
+            FileKind.OTHER -> if (folder == "Documents") 1 else 3
         }
     }
 

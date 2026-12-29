@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "DriveBackup"
+rootProject.name = "GGdrive"
 include(":app")

@@ -36,9 +36,9 @@ object BackupPaths {
     fun isInside(child: List<String>, parent: List<String>) =
         child.size >= parent.size && child.subList(0, parent.size) == parent
 
-    /** O Android não deixa nenhum app ler estas pastas; as ocultas guardam cache e lixeira. */
+    /** Pastas que o Android bloqueia, ocultas (cache e lixeira) e o que o próprio app restaurou. */
     fun shouldSkipFolder(segments: List<String>): Boolean =
-        segments.last().startsWith(".") || segments.drop(1).let { it == listOf("Android", "data") || it == listOf("Android", "obb") }
+        segments.last().startsWith(".") || segments.drop(1) in SKIPPED
 
     fun label(authority: String?, treeDocumentId: String): String {
         val segments = rootSegments(authority, treeDocumentId, null)
@@ -53,6 +53,10 @@ object BackupPaths {
     private fun split(id: String) = id.substringAfter(':').split('/').filter { it.isNotBlank() }
 
     private fun clean(name: String) = name.replace('/', '-').trim()
+
+    private val SKIPPED = setOf(
+        listOf("Android", "data"), listOf("Android", "obb"), listOf("Download", RestorePaths.FOLDER)
+    )
 
     const val EXTERNAL_STORAGE = "com.android.externalstorage.documents"
 }

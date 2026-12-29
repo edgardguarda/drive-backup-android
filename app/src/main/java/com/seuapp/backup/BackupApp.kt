@@ -12,7 +12,7 @@ class BackupApp : Application() {
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
                 crashFile.writeText(
-                    "DriveBackup ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE}, " +
+                    "GGdrive ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE}, " +
                         "${Build.MANUFACTURER} ${Build.MODEL}\n\n${error.stackTraceToString().take(6_000)}"
                 )
             }

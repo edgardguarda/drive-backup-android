@@ -13,29 +13,46 @@ import com.seuapp.backup.data.local.BackupDatabase
 import com.seuapp.backup.data.local.BackupFileEntity
 import com.seuapp.backup.data.local.BackupPrefs
 import com.seuapp.backup.data.local.BackupStats
+import com.seuapp.backup.data.local.FileFilter
+import com.seuapp.backup.data.remote.DriveAccount
 import com.seuapp.backup.data.remote.DriveAuthManager
+import com.seuapp.backup.data.remote.DriveClient
+import com.seuapp.backup.data.remote.GoogleTokenProvider
+import com.seuapp.backup.data.remote.RemoteFile
+import com.seuapp.backup.data.remote.findBackupRoot
+import com.seuapp.backup.data.remote.syncAccount
 import com.seuapp.backup.domain.BackupPaths
 import com.seuapp.backup.domain.BackupRoots
+import com.seuapp.backup.domain.FileKind
 import com.seuapp.backup.domain.StorageAccess
 import com.seuapp.backup.worker.BackupActivity
 import com.seuapp.backup.worker.BackupScheduler
+import com.seuapp.backup.worker.RestoreActivity
+import com.seuapp.backup.worker.RestoreWorker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
-data class BackupFolder(val uri: Uri, val label: String)
+data class BackupFolder(val uri: Uri, val label: String, val segments: List<String> = BackupRoots.segments(uri))
 
 data class Settings(
     val connected: Boolean = false,
     val folders: List<BackupFolder> = emptyList(),
     val autoBackup: Boolean = false,
     val wifiOnly: Boolean = true,
+    val chargingOnly: Boolean = false,
+    val appLock: Boolean = false,
+    val kinds: Set<FileKind> = FileKind.entries.toSet(),
+    val account: DriveAccount? = null,
     val storageGranted: Boolean = false,
     val batteryRestricted: Boolean = false,
     val lastRunAt: Long = 0,
@@ -46,7 +63,10 @@ data class UiState(
     val settings: Settings = Settings(),
     val stats: BackupStats = BackupStats(),
     val activity: BackupActivity = BackupActivity.Idle,
-    val recent: List<BackupFileEntity> = emptyList(),
+    val restore: RestoreActivity = RestoreActivity.Idle,
+    val files: List<BackupFileEntity> = emptyList(),
+    val filter: FileFilter = FileFilter.ALL,
+    val search: String = "",
     val message: String? = null,
     val setupSha1: String? = null
 )
@@ -59,9 +79,25 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
     private val message = MutableStateFlow<String?>(null)
     private val setupSha1 = MutableStateFlow<String?>(null)
 
+    private val filter = MutableStateFlow(FileFilter.ALL)
+    private val search = MutableStateFlow("")
+
+    /** null quando a tela de restaurar está fechada. */
+    private val _browser = MutableStateFlow<RestoreBrowser?>(null)
+    val browser: StateFlow<RestoreBrowser?> = _browser
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val files = combine(filter, search) { group, text -> group to text.trim() }
+        .flatMapLatest { (group, text) -> dao.observeFiles(group.name, text) }
+
     val state: StateFlow<UiState> = combine(
-        settings, dao.observeStats(), BackupScheduler.observe(app), dao.observeRecentFiles(), message, ::UiState
-    ).combine(setupSha1) { ui, sha1 -> ui.copy(setupSha1 = sha1) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState(settings.value))
+        combine(settings, dao.observeStats(), BackupScheduler.observe(app), RestoreWorker.observe(app)) { settings, stats, activity, restore ->
+            UiState(settings, stats, activity, restore)
+        },
+        files, filter, search, combine(message, setupSha1) { text, sha1 -> text to sha1 }
+    ) { ui, files, filter, search, (message, sha1) ->
+        ui.copy(files = files, filter = filter, search = search, message = message, setupSha1 = sha1)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState(settings.value))
 
     init {
         // Versões anteriores deixavam escolher pastas do próprio Drive
@@ -125,8 +161,120 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
         prefs.driveConnected = true
         prefs.recordConnected()
         message.value = "Google Drive conectado."
-        BackupScheduler.runAutoNow(context)
         refresh()
+        viewModelScope.launch {
+            updateAccount()
+            BackupScheduler.runAutoNow(context)
+        }
+    }
+
+    private fun driveClient() = DriveClient(GoogleTokenProvider(context))
+
+    private suspend fun updateAccount() {
+        try {
+            syncAccount(context, driveClient())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // O próximo backup tenta de novo
+        }
+        refresh()
+    }
+
+    fun disconnect() {
+        BackupScheduler.stop(context)
+        RestoreWorker.stop(context)
+        viewModelScope.launch {
+            try {
+                driveClient().revokeAccess()
+                message.value = "Google Drive desconectado."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message.value = "Desconectado neste celular. Sem internet, o acesso na Conta Google não foi retirado."
+            }
+            prefs.driveConnected = false
+            prefs.recordConnected()
+            refresh()
+        }
+    }
+
+    // ---------- Restaurar ----------
+
+    fun openRestore() {
+        _browser.value = RestoreBrowser()
+        loadBrowser(emptyList())
+    }
+
+    fun restoreOpen(folder: RemoteFile) = loadBrowser(_browser.value?.path.orEmpty() + folder)
+
+    fun restoreReload() = loadBrowser(_browser.value?.path.orEmpty())
+
+    fun restoreBack() {
+        val path = _browser.value?.path.orEmpty()
+        if (path.size <= 1) _browser.value = null else loadBrowser(path.dropLast(1))
+    }
+
+    private var loading: Job? = null
+
+    private fun loadBrowser(path: List<RemoteFile>) {
+        loading?.cancel()
+        _browser.value = RestoreBrowser(path)
+        loading = viewModelScope.launch {
+            _browser.value = try {
+                val client = driveClient()
+                val here = path.ifEmpty {
+                    listOfNotNull(client.findBackupRoot()?.let { RemoteFile(it, "GGdrive", null, isFolder = true) })
+                }
+                val items = here.lastOrNull()?.let { client.listChildren(it.id) }.orEmpty()
+                    .sortedWith(compareByDescending<RemoteFile> { it.isFolder }.thenBy { it.name.lowercase() })
+                RestoreBrowser(here, items)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RestoreBrowser(path, error = e.message ?: "Não foi possível abrir a pasta.")
+            }
+        }
+    }
+
+    fun restore(item: RemoteFile, path: List<String>) {
+        RestoreWorker.start(context, item, path)
+        message.value = "Restauração iniciada."
+    }
+
+    // ---------- Pastas e opções ----------
+
+    fun setFilter(value: FileFilter) { filter.value = value }
+
+    fun setSearch(value: String) { search.value = value }
+
+    fun toggleKind(kind: FileKind) {
+        val next = if (kind in prefs.kinds) prefs.kinds - kind else prefs.kinds + kind
+        if (next.isEmpty()) {
+            message.value = "Deixe pelo menos um tipo ligado."
+            return
+        }
+        prefs.kinds = next
+        refresh()
+        BackupScheduler.runAutoNow(context)
+    }
+
+    fun setChargingOnly(enabled: Boolean) {
+        prefs.chargingOnly = enabled
+        BackupScheduler.applyAutoBackup(context)
+        refresh()
+    }
+
+    fun setAppLock(enabled: Boolean) {
+        prefs.appLock = enabled
+        refresh()
+    }
+
+    fun recheck() {
+        viewModelScope.launch {
+            dao.requeueAll()
+            BackupScheduler.runNow(context)
+        }
     }
 
     /** Pasta vinda do seletor do Android. */
@@ -189,7 +337,7 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
         prefs.wifiOnly = enabled
         BackupScheduler.applyAutoBackup(context)
         // Quem estava esperando Wi-Fi passa a valer com a nova regra
-        if (state.value.activity == BackupActivity.WaitingForNetwork) BackupScheduler.runNow(context)
+        if (state.value.activity is BackupActivity.Waiting) BackupScheduler.runNow(context)
         refresh()
     }
 
@@ -213,6 +361,10 @@ class BackupViewModel(app: Application) : AndroidViewModel(app) {
         },
         autoBackup = prefs.autoBackup,
         wifiOnly = prefs.wifiOnly,
+        chargingOnly = prefs.chargingOnly,
+        appLock = prefs.appLock,
+        kinds = prefs.kinds,
+        account = prefs.account,
         storageGranted = StorageAccess.granted(getApplication()),
         batteryRestricted = !getApplication<Application>().getSystemService(PowerManager::class.java)
             .isIgnoringBatteryOptimizations(getApplication<Application>().packageName),

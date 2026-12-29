@@ -21,5 +21,5 @@ fun installedSha1(context: Context): String = runCatching {
 }.getOrDefault("indisponível")
 
 fun copyText(context: Context, text: String) {
-    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("DriveBackup", text))
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("GGdrive", text))
 }

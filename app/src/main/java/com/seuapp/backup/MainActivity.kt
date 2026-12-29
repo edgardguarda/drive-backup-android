@@ -3,6 +3,7 @@ package com.seuapp.backup
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
@@ -11,8 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -21,21 +24,26 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.annotation.RequiresApi
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.seuapp.backup.data.local.BackupPrefs
 import com.seuapp.backup.domain.BackupPaths
 import com.seuapp.backup.domain.StorageAccess
-import com.seuapp.backup.ui.BackupActions
-import com.seuapp.backup.ui.BackupScreen
+import com.seuapp.backup.ui.AppActions
 import com.seuapp.backup.ui.BackupViewModel
-import com.seuapp.backup.ui.DriveBackupTheme
 import com.seuapp.backup.ui.FolderPicker
+import com.seuapp.backup.ui.GGdriveTheme
+import com.seuapp.backup.ui.LockScreen
+import com.seuapp.backup.ui.MainScreen
+import com.seuapp.backup.ui.RestoreScreen
 import com.seuapp.backup.ui.StorageDialog
 import com.seuapp.backup.ui.crashView
+import com.seuapp.backup.worker.RestoreWorker
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -47,10 +55,17 @@ class MainActivity : ComponentActivity() {
     private var afterPermission: (() -> Unit)? = null
     private var askingPermission by mutableStateOf(false)
     private var pickingFolders by mutableStateOf(false)
+    private var permissionForFolders = true
+
+    /** Com o bloqueio ligado, o conteúdo só aparece depois da senha ou digital do celular. */
+    private var locked by mutableStateOf(false)
+    private var leftAt = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        locked = BackupPrefs(this).appLock
+        applyPrivacy()
         val crash = (application as BackupApp).takeCrash()
         if (crash == null) showApp() else setContentView(crashView(this, crash, ::showApp))
     }
@@ -74,11 +89,15 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.RequestPermission()
             ) { }
             val readStorage = rememberLauncherForActivityResult(
-                ActivityResultContracts.RequestPermission()
+                ActivityResultContracts.RequestMultiplePermissions()
             ) { onPermissionResult() }
+            val unlock = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { if (it.resultCode == Activity.RESULT_OK) locked = false }
+            val browser by viewModel.browser.collectAsStateWithLifecycle()
             fun openPermission() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) openAllFilesSettings()
-                else readStorage.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                else readStorage.launch(StorageAccess.OLD_PERMISSIONS)
             }
             fun askNotifications() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -86,25 +105,80 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            DriveBackupTheme {
+            GGdriveTheme {
+                if (locked) {
+                    LockScreen { credentialIntent()?.let(unlock::launch) ?: run { locked = false } }
+                    LaunchedEffect(Unit) { credentialIntent()?.let(unlock::launch) ?: run { locked = false } }
+                    return@GGdriveTheme
+                }
                 if (askingPermission) {
                     StorageDialog(
                         onAllow = {
                             askingPermission = false
                             openPermission()
                         },
-                        onUseSystemPicker = {
+                        onUseSystemPicker = if (!permissionForFolders) null else ({
                             askingPermission = false
                             afterPermission = null
                             pickFolder.launch(DocumentsContract.buildDocumentUri(BackupPaths.EXTERNAL_STORAGE, "primary:DCIM"))
-                        },
+                        }),
                         onDismiss = {
                             askingPermission = false
                             afterPermission = null
                         }
                     )
                 }
-                if (pickingFolders) {
+                val actions = AppActions(
+                    connect = {
+                        scope.launch {
+                            viewModel.connect()?.pendingIntent?.let {
+                                authorize.launch(IntentSenderRequest.Builder(it.intentSender).build())
+                            }
+                        }
+                    },
+                    addShortcut = { path -> withStorage { addShortcut(path) } },
+                    pickFolder = { withStorage { pickingFolders = true } },
+                    allowStorage = ::openPermission,
+                    removeFolder = viewModel::removeFolder,
+                    runNow = {
+                        askNotifications()
+                        viewModel.runNow()
+                    },
+                    runNowOnAnyNetwork = viewModel::runNowOnAnyNetwork,
+                    stop = viewModel::stop,
+                    setAutoBackup = {
+                        if (it) askNotifications()
+                        viewModel.setAutoBackup(it)
+                    },
+                    setWifiOnly = viewModel::setWifiOnly,
+                    allowBackground = ::allowBackground,
+                    openDrive = { open(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/drive/my-drive"))) },
+                    sendFiles = { pickFiles.launch(arrayOf("*/*")) },
+                    openCloudConsole = {
+                        open(Intent(Intent.ACTION_VIEW, Uri.parse("https://console.cloud.google.com/apis/credentials")))
+                    },
+                    disconnect = viewModel::disconnect,
+                    toggleKind = viewModel::toggleKind,
+                    setChargingOnly = viewModel::setChargingOnly,
+                    setAppLock = ::setAppLock,
+                    setFilter = viewModel::setFilter,
+                    setSearch = viewModel::setSearch,
+                    openInDrive = { id -> open(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/file/d/${Uri.encode(id)}/view"))) },
+                    openPrivacy = {
+                        open(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/edgardguarda/drive-backup-android/blob/main/PRIVACY.md")))
+                    },
+                    recheck = viewModel::recheck,
+                    openRestore = viewModel::openRestore,
+                    restoreOpen = viewModel::restoreOpen,
+                    restoreBack = viewModel::restoreBack,
+                    restoreReload = viewModel::restoreReload,
+                    restore = { item, path -> withStorage(forFolders = false) { viewModel.restore(item, path) } },
+                    stopRestore = { RestoreWorker.stop(this) },
+                    messageShown = { viewModel.messageShown() }
+                )
+                val restoring = browser
+                if (restoring != null) RestoreScreen(restoring, state.restore, actions)
+                else if (pickingFolders) {
                     FolderPicker(
                         volumes = remember { StorageAccess.volumes(this) },
                         onClose = { pickingFolders = false },
@@ -113,40 +187,7 @@ class MainActivity : ComponentActivity() {
                             viewModel.addPaths(it)
                         }
                     )
-                } else BackupScreen(
-                    state,
-                    BackupActions(
-                        connect = {
-                            scope.launch {
-                                viewModel.connect()?.pendingIntent?.let {
-                                    authorize.launch(IntentSenderRequest.Builder(it.intentSender).build())
-                                }
-                            }
-                        },
-                        addShortcut = { path -> withStorage { addShortcut(path) } },
-                        pickFolder = { withStorage { pickingFolders = true } },
-                        allowStorage = ::openPermission,
-                        removeFolder = viewModel::removeFolder,
-                        runNow = {
-                            askNotifications()
-                            viewModel.runNow()
-                        },
-                        runNowOnAnyNetwork = viewModel::runNowOnAnyNetwork,
-                        stop = viewModel::stop,
-                        setAutoBackup = {
-                            if (it) askNotifications()
-                            viewModel.setAutoBackup(it)
-                        },
-                        setWifiOnly = viewModel::setWifiOnly,
-                        openBatterySettings = ::allowBackground,
-                        openDrive = { open(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/drive/my-drive"))) },
-                        sendFiles = { pickFiles.launch(arrayOf("*/*")) },
-                        openCloudConsole = {
-                            open(Intent(Intent.ACTION_VIEW, Uri.parse("https://console.cloud.google.com/apis/credentials")))
-                        },
-                        messageShown = { viewModel.messageShown() }
-                    )
-                )
+                } else MainScreen(state, actions)
             }
         }
     }
@@ -159,8 +200,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun withStorage(action: () -> Unit) {
+    override fun onStop() {
+        super.onStop()
+        leftAt = SystemClock.elapsedRealtime()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Uma saída rápida, como a tela de permissão, não pede a senha de novo
+        if (leftAt > 0 && SystemClock.elapsedRealtime() - leftAt > LOCK_AFTER_MS && BackupPrefs(this).appLock) locked = true
+    }
+
+    /** Tela de senha do próprio Android; null se o celular não tem bloqueio. */
+    @Suppress("DEPRECATION")
+    private fun credentialIntent(): Intent? = getSystemService(KeyguardManager::class.java)
+        .createConfirmDeviceCredentialIntent("GGdrive", "Confirme que é você")
+
+    private fun setAppLock(enabled: Boolean) {
+        if (enabled && !getSystemService(KeyguardManager::class.java).isDeviceSecure) {
+            viewModel.showMessage("Crie antes uma senha de tela nas configurações do celular.")
+            return
+        }
+        viewModel.setAppLock(enabled)
+        applyPrivacy()
+    }
+
+    /** Esconde o conteúdo em capturas e na lista de apps recentes. */
+    private fun applyPrivacy() {
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        if (BackupPrefs(this).appLock) window.addFlags(secure) else window.clearFlags(secure)
+    }
+
+    private fun withStorage(forFolders: Boolean = true, action: () -> Unit) {
         if (StorageAccess.granted(this)) return action()
+        permissionForFolders = forFolders
         afterPermission = action
         askingPermission = true
     }
@@ -241,5 +314,6 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val MAX_SHARED = 100
+        const val LOCK_AFTER_MS = 60_000L
     }
 }

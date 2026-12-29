@@ -12,8 +12,11 @@ data class BackupStats(
     val pendingBytes: Long = 0,
     val uploaded: Int = 0,
     val uploadedBytes: Long = 0,
-    val failed: Int = 0
+    val failed: Int = 0,
+    val failedBytes: Long = 0
 )
+
+enum class FileFilter(val label: String) { ALL("Todos"), SAVED("Guardados"), QUEUE("Na fila"), FAILED("Com erro") }
 
 /** Arquivo confirmado pelo Drive, à espera de ser anotado no banco. */
 data class Sent(val uriString: String, val driveFileId: String, val md5: String?)
@@ -28,8 +31,18 @@ interface BackupDao {
     @Query("SELECT * FROM backup_files WHERE status != 'UPLOADED'")
     suspend fun getPending(): List<BackupFileEntity>
 
-    @Query("SELECT * FROM backup_files WHERE status != 'PENDING' ORDER BY status = 'FAILED' DESC, updatedAt DESC LIMIT 30")
-    fun observeRecentFiles(): Flow<List<BackupFileEntity>>
+    /** [group] é o nome de um [FileFilter]; [text] procura no nome do arquivo. */
+    @Query(
+        "SELECT * FROM backup_files WHERE " +
+            "(:group = 'ALL' OR (:group = 'SAVED' AND status = 'UPLOADED') " +
+            "OR (:group = 'QUEUE' AND status IN ('PENDING', 'UPLOADING')) OR (:group = 'FAILED' AND status = 'FAILED')) " +
+            "AND (:text = '' OR instr(lower(displayName), lower(:text)) > 0) ORDER BY updatedAt DESC LIMIT 200"
+    )
+    fun observeFiles(group: String, text: String): Flow<List<BackupFileEntity>>
+
+    /** Volta tudo para a fila. O que já está igual no Drive é reconhecido e não sobe de novo. */
+    @Query("UPDATE backup_files SET status = 'PENDING', uploadSessionUri = NULL")
+    suspend fun requeueAll()
 
     @Query(
         "SELECT " +
@@ -37,7 +50,8 @@ interface BackupDao {
             "COALESCE(SUM(CASE WHEN status IN ('PENDING', 'UPLOADING') THEN sizeBytes ELSE 0 END), 0) AS pendingBytes, " +
             "COALESCE(SUM(status = 'UPLOADED'), 0) AS uploaded, " +
             "COALESCE(SUM(CASE WHEN status = 'UPLOADED' THEN sizeBytes ELSE 0 END), 0) AS uploadedBytes, " +
-            "COALESCE(SUM(status = 'FAILED'), 0) AS failed " +
+            "COALESCE(SUM(status = 'FAILED'), 0) AS failed, " +
+            "COALESCE(SUM(CASE WHEN status = 'FAILED' THEN sizeBytes ELSE 0 END), 0) AS failedBytes " +
             "FROM backup_files"
     )
     fun observeStats(): Flow<BackupStats>

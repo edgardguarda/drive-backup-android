@@ -58,7 +58,7 @@ class BackupTest {
 
     private var lastSession: String? = null
     private val big = Random(1).nextBytes(KB256 * 3 + 12_345)
-    private val stored get() = drive.files().getValue("DriveBackup/Celular/Armazenamento interno/DCIM/foto.jpg").data
+    private val stored get() = drive.files().getValue("GGdrive/Celular/Armazenamento interno/DCIM/foto.jpg").data
 
     @Test fun `mantem as subpastas e envia o grande em um fluxo so`() {
         send(big)
@@ -170,6 +170,19 @@ class BackupTest {
         assertThrows(java.io.FileNotFoundException::class.java) { runBlocking { newRun().backup(src, folder, null) } }
     }
 
+    @Test fun `quem ja tinha a pasta DriveBackup continua nela`() {
+        val old = drive.add("DriveBackup", "root", true)
+        send(big)
+        assertEquals(old.id, drive.nodes.values.first { it.name == "Celular" }.parent)
+        assertTrue(drive.nodes.values.none { it.name == "GGdrive" })
+    }
+
+    @Test fun `nao envia o arquivo para um endereco que nao e do google`() {
+        drive.sessionHost = "https://malicioso.example/session"
+        assertThrows(TransientDriveException::class.java) { send(big) }
+        assertEquals(0, drive.chunkRequests)
+    }
+
     @Test fun `espera quando o drive pede para ir mais devagar`() {
         drive.rateLimits = 7
         send(byteArrayOf(1, 2, 3))
@@ -178,9 +191,9 @@ class BackupTest {
 
     @Test fun `espaco livre e conta ilimitada`() = runBlocking {
         val client = DriveClient(tokens, drive.server.url("/").toString().trimEnd('/'), retryDelayMs = 1)
-        assertEquals(null, client.freeSpace())
+        assertEquals(null, client.account().free)
         drive.limit = 1000
-        assertEquals(900L, client.freeSpace())
+        assertEquals(900L, client.account().free)
     }
 
     @Test fun `fila leva o importante e recente antes e separa grandes de pequenos`() {

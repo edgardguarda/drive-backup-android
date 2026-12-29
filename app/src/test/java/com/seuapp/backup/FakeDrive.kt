@@ -35,6 +35,11 @@ class FakeDrive : Dispatcher() {
     var rateLimits = 0
     var limit: Long? = null
     var latencyMs = 0L
+    var email = "eu@exemplo.com"
+    /** Corta o próximo download depois desta quantidade de bytes. */
+    var cutDownload: Int? = null
+    var ranges = mutableListOf<String?>()
+    var sessionHost: String? = null
 
     fun path(node: Node): String = (nodes[node.parent]?.let { path(it) + "/" } ?: "") + node.name
     fun files() = nodes.values.filter { !it.folder }.associate { path(it) to it }
@@ -48,7 +53,8 @@ class FakeDrive : Dispatcher() {
         if (request.getHeader("Authorization") != "Bearer $validToken") return MockResponse().setResponseCode(401)
         if (request.method != "GET" && rateLimits > 0) { rateLimits--; return error(403, "userRateLimitExceeded") }
         return when {
-            url.encodedPath == "/drive/v3/about" -> ok(JSONObject().put("storageQuota", JSONObject().put("usage", "100").apply { limit?.let { put("limit", "$it") } }))
+            url.encodedPath == "/drive/v3/about" -> ok(JSONObject().put("user", JSONObject().put("emailAddress", email)).put("storageQuota", JSONObject().put("usage", "100").apply { limit?.let { put("limit", "$it") } }))
+            url.queryParameter("alt") == "media" -> media(request, url.pathSegments.last())
             url.encodedPath == "/drive/v3/files" && request.method == "GET" -> list(url.queryParameter("q")!!, url.queryParameter("pageToken"))
             url.encodedPath == "/drive/v3/files" -> {
                 val meta = JSONObject(request.body.readUtf8())
@@ -63,9 +69,26 @@ class FakeDrive : Dispatcher() {
                 sessions[id] = Session(fileId, meta.optString("name"), meta.optJSONArray("parents")?.getString(0),
                     request.getHeader("X-Upload-Content-Length")!!.toLong())
                 uploads++
-                MockResponse().setHeader("Location", server.url("/session?id=$id"))
+                MockResponse().setHeader("Location", sessionHost ?: server.url("/session?id=$id"))
             }
         }
+    }
+
+    private fun media(request: RecordedRequest, id: String): MockResponse {
+        val data = nodes[id]!!.data
+        val range = request.getHeader("Range")
+        ranges += range
+        val from = range?.removePrefix("bytes=")?.removeSuffix("-")?.toInt() ?: 0
+        if (from >= data.size && data.isNotEmpty()) return MockResponse().setResponseCode(416)
+        val body = Buffer().write(data, from, data.size - from)
+        val response = MockResponse().setResponseCode(if (range == null) 200 else 206).setBody(body)
+        cutDownload?.let {
+            cutDownload = null
+            // Promete tudo e entrega só uma parte
+            return MockResponse().setResponseCode(200).setBody(Buffer().write(data, 0, it))
+                .setHeader("Content-Length", data.size).setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+        }
+        return response
     }
 
     private fun small(request: RecordedRequest, fileId: String?): MockResponse {
@@ -126,7 +149,7 @@ class FakeDrive : Dispatcher() {
 
     private fun json(n: Node) = JSONObject().put("id", n.id).put("name", n.name).put("parents", JSONArray().put(n.parent))
         .put("mimeType", if (n.folder) "application/vnd.google-apps.folder" else "application/octet-stream")
-        .apply { if (!n.folder) put("md5Checksum", md5(n.data)) }
+        .apply { if (!n.folder) put("md5Checksum", md5(n.data)).put("size", "${n.data.size}").put("modifiedTime", "2023-11-14T22:13:20Z") }
 
     private fun ok(body: JSONObject) = MockResponse().setBody(body.toString()).setHeadersDelay(latencyMs, java.util.concurrent.TimeUnit.MILLISECONDS)
 

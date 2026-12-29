@@ -14,8 +14,8 @@ android {
         minSdk = 26
         // Com 35, o Android 15 interrompe envios após 6 horas por dia. A Play Store exige 35
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "2.0.0"
     }
 
     // A versão final usa a mesma chave da de depuração, para o login do Google valer nas duas.
@@ -31,6 +31,10 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
+            // Retira do APK o código das bibliotecas que o app não usa
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
